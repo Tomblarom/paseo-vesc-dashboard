@@ -1,0 +1,9 @@
+{
+  "id": "vesc-dashboard",
+  "name": "VESC Dashboard",
+  "description": "Live Qt QML dashboard preview: simulator or loopback TCP renderer frames in a workspace panel.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.11.2"
+  }
+}

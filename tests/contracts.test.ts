@@ -1,0 +1,82 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  PREVIEW_MAX_FRAME_BASE64,
+  previewFrame,
+  previewStart,
+  previewStatus,
+  previewStop,
+} from "../shared/preview";
+
+test("preview.start accepts simulator input", () => {
+  assert.deepEqual(previewStart.input.parse({ mode: "simulate", owner: "panel-1" }), {
+    mode: "simulate",
+    owner: "panel-1",
+  });
+});
+
+test("preview.start accepts loopback TCP input with explicit confirmation", () => {
+  assert.deepEqual(
+    previewStart.input.parse({ mode: "tcp", port: 5555, confirmTcp: true, owner: "panel-1" }),
+    { mode: "tcp", port: 5555, confirmTcp: true, owner: "panel-1" },
+  );
+  assert.deepEqual(
+    previewStart.input.parse({ mode: "tcp", port: 1024, confirmTcp: true, owner: "o" }),
+    { mode: "tcp", port: 1024, confirmTcp: true, owner: "o" },
+  );
+  assert.deepEqual(
+    previewStart.input.parse({ mode: "tcp", port: 65535, confirmTcp: true, owner: "o" }),
+    { mode: "tcp", port: 65535, confirmTcp: true, owner: "o" },
+  );
+});
+
+test("preview.start rejects TCP without confirmation or with bad ports", () => {
+  assert.throws(() => previewStart.input.parse({ mode: "tcp", port: 5555, owner: "o" }));
+  assert.throws(() =>
+    previewStart.input.parse({ mode: "tcp", port: 5555, confirmTcp: false, owner: "o" }),
+  );
+  assert.throws(() => previewStart.input.parse({ mode: "tcp", confirmTcp: true, owner: "o" }));
+  for (const port of [0, 1023, 65536, -1, 5.5, Number.NaN, "5555", null]) {
+    assert.throws(
+      () => previewStart.input.parse({ mode: "tcp", port, confirmTcp: true, owner: "o" }),
+      `port ${String(port)} must be rejected`,
+    );
+  }
+  assert.throws(() => previewStart.input.parse({ mode: "simulate" }));
+  assert.throws(() => previewStart.input.parse({ mode: "simulate", owner: "" }));
+  assert.throws(() => previewStart.input.parse({ mode: "serial", owner: "o" }));
+});
+
+test("preview.frame output bounds the JPEG size", () => {
+  const max = "A".repeat(PREVIEW_MAX_FRAME_BASE64);
+  assert.equal(PREVIEW_MAX_FRAME_BASE64, 512 * 1024);
+  assert.deepEqual(
+    previewFrame.output.parse({ state: "running", seq: 1, jpeg: max, fresh: true }),
+    { state: "running", seq: 1, jpeg: max, fresh: true },
+  );
+  assert.throws(() =>
+    previewFrame.output.parse({
+      state: "running",
+      seq: 2,
+      jpeg: `${max}A`,
+      fresh: true,
+    }),
+  );
+  assert.deepEqual(previewFrame.output.parse({ state: "idle", seq: 0, fresh: false }), {
+    state: "idle",
+    seq: 0,
+    fresh: false,
+  });
+});
+
+test("preview.stop and preview.status validate their shapes", () => {
+  assert.deepEqual(previewStop.input.parse({ owner: "panel-1" }), { owner: "panel-1" });
+  assert.throws(() => previewStop.input.parse({ owner: "" }));
+  assert.throws(() => previewStop.input.parse({}));
+  assert.deepEqual(previewStatus.input.parse({}), {});
+  assert.deepEqual(previewStatus.input.parse({ owner: "panel-1" }), { owner: "panel-1" });
+  assert.deepEqual(
+    previewStatus.output.parse({ state: "error", error: "Renderer disconnected (exit code 1)." }),
+    { state: "error", error: "Renderer disconnected (exit code 1)." },
+  );
+});

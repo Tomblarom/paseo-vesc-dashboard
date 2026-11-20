@@ -1,0 +1,299 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { access } from "node:fs/promises";
+import { dirname } from "node:path";
+import { PreviewManager, minimalChildEnv } from "../server/preview";
+import { decodeJpeg, installFixture, pidAlive, waitFor, type HelloPayload } from "./helpers";
+
+const FAST = { startupTimeoutMs: 5000, leaseMs: 30_000, gracefulMs: 500, termMs: 500, killMs: 500 };
+
+async function firstFrame(manager: PreviewManager, owner: string): Promise<HelloPayload> {
+  let payload: HelloPayload | undefined;
+  await waitFor(
+    () => {
+      const frame = manager.frame(owner);
+      if (frame.jpeg) payload = decodeJpeg<HelloPayload>(frame.jpeg);
+      return payload !== undefined;
+    },
+    5000,
+    "first frame",
+  );
+  assert.ok(payload);
+  return payload;
+}
+
+test("simulate start streams frames with the contracted argv", async () => {
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  try {
+    const started = await manager.start({ mode: "simulate", owner: "owner-1" });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    assert.equal(started.mode, "simulate");
+    assert.equal(started.owner, "owner-1");
+
+    const hello = await firstFrame(manager, "owner-1");
+    assert.deepEqual(hello.argv, ["--simulate"]);
+
+    // The fixture emits exactly 4 frames; wait for all before asserting.
+    await waitFor(() => manager.status("owner-1").seq === 4, 5000, "all frames");
+    const status = manager.status("owner-1");
+    assert.equal(status.state, "running");
+    assert.equal(status.mode, "simulate");
+
+    // Latest-wins polling: no resend when nothing is newer.
+    const current = manager.frame("owner-1", status.seq);
+    assert.equal(current.fresh, false);
+    assert.equal(current.jpeg, undefined);
+
+    const stopped = await manager.stop("owner-1");
+    assert.equal(stopped.stopped, true);
+    assert.equal(manager.status().state, "idle");
+    await waitFor(() => !pidAlive(hello.pid), 5000, "renderer exit");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("tcp start passes the port through", async () => {
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  try {
+    const started = await manager.start({ mode: "tcp", port: 5555, confirmTcp: true, owner: "o" });
+    assert.equal(started.ok, true);
+    const hello = await firstFrame(manager, "o");
+    assert.deepEqual(hello.argv, ["--tcp-port", "5555"]);
+    assert.equal(manager.status("o").port, 5555);
+    await manager.stop("o");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("child gets a minimal explicit environment without inherited secrets", async () => {
+  process.env.VESC_TEST_SECRET = "must-not-leak";
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  try {
+    await manager.start({ mode: "simulate", owner: "o" });
+    const hello = await firstFrame(manager, "o");
+    const keys = Object.keys(hello.env).sort();
+    assert.deepEqual(keys, [
+      "HOME",
+      "PATH",
+      "TMPDIR",
+      "XDG_CACHE_HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_RUNTIME_DIR",
+    ]);
+    assert.equal(hello.env.VESC_TEST_SECRET, undefined);
+    assert.equal(hello.env.PATH, minimalChildEnv("/tmp/unused").PATH);
+    const pathDirs = (hello.env.PATH ?? "").split(":");
+    assert.ok(pathDirs.includes(dirname(process.execPath)));
+    assert.ok(pathDirs.includes("/usr/bin"));
+    assert.ok(pathDirs.includes("/bin"));
+    assert.ok(pathDirs.length <= 4);
+    const home = hello.env.HOME;
+    assert.ok(home && home.length > 0);
+    assert.equal(hello.env.TMPDIR, home);
+    assert.equal(hello.env.XDG_RUNTIME_DIR, home);
+    await manager.stop("o");
+    await assert.rejects(access(home), "temp home must be removed after stop");
+  } finally {
+    delete process.env.VESC_TEST_SECRET;
+    await manager.dispose();
+  }
+});
+
+test("only one preview at a time; foreign owners get busy", async () => {
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  try {
+    const first = await manager.start({ mode: "simulate", owner: "owner-1" });
+    assert.equal(first.ok, true);
+
+    const busy = await manager.start({ mode: "simulate", owner: "owner-2" });
+    assert.equal(busy.ok, false);
+    if (busy.ok) return;
+    assert.equal(busy.reason, "busy");
+
+    const refused = await manager.stop("owner-2");
+    assert.equal(refused.stopped, false);
+    assert.equal(refused.reason, "busy");
+
+    // Same owner with identical params is idempotent, not a restart.
+    const again = await manager.start({ mode: "simulate", owner: "owner-1" });
+    assert.equal(again.ok, true);
+    if (again.ok && first.ok) assert.equal(again.startedAt, first.startedAt);
+
+    const stopped = await manager.stop("owner-1");
+    assert.equal(stopped.stopped, true);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("expired leases stop the preview and allow takeover", async () => {
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    ...FAST,
+    leaseMs: 200,
+  });
+  try {
+    await manager.start({ mode: "simulate", owner: "gone" });
+    await firstFrame(manager, "gone");
+    await waitFor(() => manager.status().state === "error", 5000, "lease expiry");
+    assert.match(manager.status().error ?? "", /lease expired/);
+
+    const takeover = await manager.start({ mode: "simulate", owner: "new-owner" });
+    assert.equal(takeover.ok, true);
+    await firstFrame(manager, "new-owner");
+    await manager.stop("new-owner");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("frame polling refreshes the lease", async () => {
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    ...FAST,
+    leaseMs: 400,
+  });
+  try {
+    await manager.start({ mode: "simulate", owner: "poller" });
+    await firstFrame(manager, "poller");
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      manager.frame("poller");
+    }
+    assert.equal(manager.status("poller").state, "running");
+    await manager.stop("poller");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("startup timeout ends a silent renderer", async () => {
+  const renderer = await installFixture("silent.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    ...FAST,
+    startupTimeoutMs: 200,
+  });
+  try {
+    const started = await manager.start({ mode: "simulate", owner: "o" });
+    assert.equal(started.ok, true);
+    await waitFor(() => manager.status().state === "error", 5000, "startup timeout");
+    assert.match(manager.status().error ?? "", /timed out/);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("missing renderer reports unavailable and stop clears it", async () => {
+  const manager = new PreviewManager({
+    rendererPath: "/nonexistent/vesc-dashboard-renderer",
+    ...FAST,
+  });
+  try {
+    const started = await manager.start({ mode: "simulate", owner: "o" });
+    assert.equal(started.ok, false);
+    if (started.ok) return;
+    assert.equal(started.reason, "unavailable");
+    assert.match(started.message, /Renderer unavailable/);
+    assert.equal(manager.status().state, "error");
+    const dismissed = await manager.stop("other-owner");
+    assert.equal(dismissed.stopped, true);
+    assert.equal(manager.status().state, "idle");
+    const idleStop = await manager.stop("o");
+    assert.equal(idleStop.stopped, false);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("renderer error events are terminal", async () => {
+  const renderer = await installFixture("error.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  let pid = 0;
+  try {
+    await manager.start({ mode: "simulate", owner: "o" });
+    const hello = await firstFrame(manager, "o");
+    pid = hello.pid;
+    await waitFor(() => manager.status().state === "error", 5000, "terminal error");
+    assert.equal(manager.status().error, "Synthetic renderer failure.");
+    await waitFor(() => !pidAlive(pid), 5000, "renderer reap");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("unexpected renderer exit surfaces as disconnect", async () => {
+  const renderer = await installFixture("exit-code.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  try {
+    await manager.start({ mode: "simulate", owner: "o" });
+    await waitFor(() => manager.status().state === "error", 5000, "disconnect");
+    assert.match(manager.status().error ?? "", /disconnected \(exit code 3\)/);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("oversize and invalid renderer output fail the session", async () => {
+  for (const fixture of ["oversize.mjs", "invalid.mjs"]) {
+    const renderer = await installFixture(fixture);
+    const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+    try {
+      await manager.start({ mode: "simulate", owner: "o" });
+      await waitFor(() => manager.status().state === "error", 5000, `${fixture} rejected`);
+      assert.match(manager.status().error ?? "", /oversized|invalid/);
+    } finally {
+      await manager.dispose();
+    }
+  }
+});
+
+test("stdin-ignoring renderer is stopped via SIGTERM", async () => {
+  const renderer = await installFixture("ignore-stdin.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    ...FAST,
+    gracefulMs: 200,
+    termMs: 1000,
+    killMs: 500,
+  });
+  try {
+    await manager.start({ mode: "simulate", owner: "o" });
+    const hello = await firstFrame(manager, "o");
+    await manager.stop("o");
+    assert.equal(manager.status().state, "idle");
+    await waitFor(() => !pidAlive(hello.pid), 5000, "SIGTERM reap");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("SIGTERM-ignoring renderer is stopped via SIGKILL", async () => {
+  const renderer = await installFixture("ignore-term.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    ...FAST,
+    gracefulMs: 200,
+    termMs: 200,
+    killMs: 1000,
+  });
+  try {
+    await manager.start({ mode: "simulate", owner: "o" });
+    const hello = await firstFrame(manager, "o");
+    await manager.stop("o");
+    assert.equal(manager.status().state, "idle");
+    await waitFor(() => !pidAlive(hello.pid), 5000, "SIGKILL reap");
+  } finally {
+    await manager.dispose();
+  }
+});

@@ -1,0 +1,578 @@
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import { spawnProcess } from "@getpaseo/plugin/server";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { access, constants, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  PREVIEW_MAX_FRAME_BASE64,
+  PREVIEW_MAX_MESSAGE,
+  PREVIEW_MAX_PORT,
+  PREVIEW_MIN_PORT,
+  previewFrame,
+  previewStart,
+  previewStatus,
+  previewStop,
+  type PreviewState,
+} from "../shared/preview";
+
+export type PreviewStartInput = RpcInput<typeof previewStart>;
+export type PreviewStartOutput = RpcOutput<typeof previewStart>;
+export type PreviewStopOutput = RpcOutput<typeof previewStop>;
+export type PreviewStatusOutput = RpcOutput<typeof previewStatus>;
+export type PreviewFrameOutput = RpcOutput<typeof previewFrame>;
+
+export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
+export const DEFAULT_LEASE_MS = 30_000;
+export const DEFAULT_GRACEFUL_MS = 2_000;
+export const DEFAULT_TERM_MS = 2_000;
+export const DEFAULT_KILL_MS = 2_000;
+
+// Largest single stdout line accepted: a max-size frame plus JSON framing.
+const MAX_LINE_BYTES = 640 * 1024;
+// Slack for a partial line still arriving in chunks before it counts as oversize.
+const MAX_BUFFER_BYTES = MAX_LINE_BYTES + 64 * 1024;
+const STDERR_TAIL_CHARS = 4096;
+const STDERR_HINT_CHARS = 160;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+
+export interface PreviewManagerOptions {
+  rendererPath: string | (() => Promise<string>);
+  startupTimeoutMs?: number;
+  leaseMs?: number;
+  gracefulMs?: number;
+  termMs?: number;
+  killMs?: number;
+  now?: () => number;
+}
+
+interface ActiveSession {
+  owner: string;
+  mode: "simulate" | "tcp";
+  port?: number;
+  child: ChildProcessWithoutNullStreams;
+  startedAt: string;
+  leaseUntil: number;
+  state: Exclude<PreviewState, "idle" | "error">;
+  lastJpeg?: string;
+  lastFrameAt?: string;
+  tmpHome: string;
+  buffer: string;
+  stderrTail: string;
+  startupTimer?: ReturnType<typeof setTimeout>;
+  leaseTimer?: ReturnType<typeof setTimeout>;
+  expectExit: boolean;
+}
+
+/**
+ * Owns the single renderer child process. At most one preview runs at a time;
+ * the starter holds it under an owner id plus a polling-refreshed lease, and
+ * shutdown always closes stdin first (graceful exit) with bounded
+ * SIGTERM/SIGKILL escalation. The plugin itself never opens a network
+ * listener: TCP belongs to the renderer child on loopback only.
+ */
+export class PreviewManager {
+  private readonly rendererPath: PreviewManagerOptions["rendererPath"];
+  private readonly startupTimeoutMs: number;
+  private readonly leaseMs: number;
+  private readonly gracefulMs: number;
+  private readonly termMs: number;
+  private readonly killMs: number;
+  private readonly now: () => number;
+  private session: ActiveSession | undefined;
+  private reaping: Promise<void> | undefined;
+  private lastError: { message: string; at: string } | undefined;
+  private seq = 0;
+  private op: Promise<void> = Promise.resolve();
+
+  constructor(options: PreviewManagerOptions) {
+    this.rendererPath = options.rendererPath;
+    this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
+    this.gracefulMs = options.gracefulMs ?? DEFAULT_GRACEFUL_MS;
+    this.termMs = options.termMs ?? DEFAULT_TERM_MS;
+    this.killMs = options.killMs ?? DEFAULT_KILL_MS;
+    this.now = options.now ?? Date.now;
+  }
+
+  start(input: PreviewStartInput): Promise<PreviewStartOutput> {
+    return this.enqueue(async () => {
+      await this.reaping;
+      if (input.mode === "tcp" && !isValidPort(input.port)) {
+        return this.startFailed("unavailable", "Invalid TCP port.", "idle");
+      }
+      const current = this.session;
+      if (current) {
+        if (this.leaseAlive(current)) {
+          if (current.owner === input.owner && sameParams(current, input)) {
+            return this.startOk(current);
+          }
+          if (current.owner !== input.owner) {
+            return this.startFailed(
+              "busy",
+              "Another session already runs this preview.",
+              current.state,
+            );
+          }
+          await this.shutdownDetached(current, "restarting with new settings");
+        } else {
+          await this.shutdownDetached(current, "previous lease expired");
+        }
+      }
+      this.lastError = undefined;
+
+      let rendererPath: string;
+      try {
+        rendererPath = typeof this.rendererPath === "string" ? this.rendererPath : await this.rendererPath();
+      } catch (error) {
+        const message = shortError(error);
+        this.lastError = { message, at: this.isoNow() };
+        return this.startFailed("unavailable", message, "error");
+      }
+      const runnable = await this.checkRenderer(rendererPath);
+      if (!runnable.ok) {
+        this.lastError = { message: runnable.message, at: this.isoNow() };
+        return this.startFailed("unavailable", runnable.message, "error");
+      }
+
+      const tmpHome = await mkdtemp(join(tmpdir(), "vesc-dashboard-"));
+      const args = input.mode === "simulate" ? ["--simulate"] : ["--tcp-port", String(input.port)];
+      let child: ChildProcessWithoutNullStreams;
+      try {
+        child = spawnProcess(rendererPath, args, {
+          stdio: "pipe",
+          cwd: tmpHome,
+          env: minimalChildEnv(tmpHome),
+        });
+      } catch (error) {
+        await this.removeTempHome(tmpHome);
+        const message = `Renderer unavailable: ${shortError(error)}.`;
+        this.lastError = { message, at: this.isoNow() };
+        return this.startFailed("unavailable", message, "error");
+      }
+
+      const startedAt = this.isoNow();
+      const session: ActiveSession = {
+        owner: input.owner,
+        mode: input.mode,
+        port: input.mode === "tcp" ? input.port : undefined,
+        child,
+        startedAt,
+        leaseUntil: this.now() + this.leaseMs,
+        state: "starting",
+        tmpHome,
+        buffer: "",
+        stderrTail: "",
+        expectExit: false,
+      };
+      this.session = session;
+      // Stdin stays open for the whole preview; closing it is the graceful exit.
+      child.stdin.on("error", () => {});
+      child.stdout.on("error", () => {});
+      child.stderr.on("error", () => {});
+      child.stdout.on("data", (chunk: Buffer) => this.ingest(session, chunk));
+      child.stderr.on("data", (chunk: Buffer) => {
+        if (this.session !== session) return;
+        session.stderrTail = (session.stderrTail + chunk.toString("utf8")).slice(
+          -STDERR_TAIL_CHARS,
+        );
+      });
+      child.on("error", (error: unknown) => {
+        const message =
+          `Renderer unavailable: failed to start ` +
+          `(${(error as NodeJS.ErrnoException)?.code ?? shortError(error)}).`;
+        this.failSession(session, message);
+      });
+      child.on("close", (code, signal) => this.onChildClose(session, code, signal));
+      session.startupTimer = this.later(this.startupTimeoutMs, () => {
+        void this.enqueue(async () => {
+          if (this.session === session && session.state === "starting") {
+            const seconds = Math.round(this.startupTimeoutMs / 1000);
+            this.failSession(
+              session,
+              `Renderer startup timed out after ${seconds} seconds with no frame.`,
+            );
+          }
+        });
+      });
+      this.scheduleLease(session);
+      return this.startOk(session);
+    });
+  }
+
+  stop(owner: string): Promise<PreviewStopOutput> {
+    return this.enqueue(async () => {
+      await this.reaping;
+      const current = this.session;
+      if (!current) {
+        if (this.lastError) {
+          this.lastError = undefined;
+          return { stopped: true, state: "idle" as const };
+        }
+        return { stopped: false, state: "idle" as const };
+      }
+      if (current.owner !== owner && this.leaseAlive(current)) {
+        return {
+          stopped: false,
+          reason: "busy" as const,
+          message: "Another session owns this preview.",
+          state: current.state,
+        };
+      }
+      await this.shutdownDetached(current, "stopped");
+      return { stopped: true, state: "idle" as const };
+    });
+  }
+
+  status(owner?: string): PreviewStatusOutput {
+    this.refreshLease(owner);
+    const current = this.session;
+    if (!current) {
+      if (this.lastError) return { state: "error", error: this.lastError.message };
+      return { state: "idle" };
+    }
+    return {
+      state: current.state,
+      mode: current.mode,
+      ...(current.port === undefined ? {} : { port: current.port }),
+      owner: current.owner,
+      startedAt: current.startedAt,
+      ...(current.lastFrameAt === undefined ? {} : { lastFrameAt: current.lastFrameAt }),
+      seq: this.seq,
+    };
+  }
+
+  frame(owner?: string, afterSeq?: number): PreviewFrameOutput {
+    this.refreshLease(owner);
+    const current = this.session;
+    if (!current) {
+      if (this.lastError) {
+        return { state: "error", seq: this.seq, fresh: false, error: this.lastError.message };
+      }
+      return { state: "idle", seq: this.seq, fresh: false };
+    }
+    const fresh = (afterSeq ?? -1) < this.seq && current.lastJpeg !== undefined;
+    return {
+      state: current.state,
+      seq: this.seq,
+      ...(fresh && current.lastJpeg !== undefined ? { jpeg: current.lastJpeg } : {}),
+      fresh,
+    };
+  }
+
+  dispose(): Promise<void> {
+    return this.enqueue(async () => {
+      await this.reaping;
+      const current = this.session;
+      if (current) await this.shutdownDetached(current, "plugin stopping");
+      this.lastError = undefined;
+    });
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.op.then(fn);
+    this.op = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private leaseAlive(session: ActiveSession): boolean {
+    return this.now() < session.leaseUntil;
+  }
+
+  private refreshLease(owner?: string): void {
+    const current = this.session;
+    if (!current || owner === undefined || owner !== current.owner) return;
+    current.leaseUntil = this.now() + this.leaseMs;
+    this.scheduleLease(current);
+  }
+
+  private scheduleLease(session: ActiveSession): void {
+    if (session.leaseTimer) clearTimeout(session.leaseTimer);
+    session.leaseTimer = this.later(this.leaseMs, () => {
+      void this.enqueue(async () => {
+        if (this.session === session && !this.leaseAlive(session)) {
+          this.lastError = {
+            message: "Preview stopped: the client lease expired.",
+            at: this.isoNow(),
+          };
+          await this.shutdownDetached(session, "lease expired");
+        }
+      });
+    });
+  }
+
+  private later(ms: number, fn: () => void): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(fn, Math.max(0, ms));
+    timer.unref();
+    return timer;
+  }
+
+  private clearTimers(session: ActiveSession): void {
+    if (session.startupTimer) clearTimeout(session.startupTimer);
+    if (session.leaseTimer) clearTimeout(session.leaseTimer);
+    session.startupTimer = undefined;
+    session.leaseTimer = undefined;
+  }
+
+  private ingest(session: ActiveSession, chunk: Buffer): void {
+    if (this.session !== session) return;
+    session.buffer += chunk.toString("utf8");
+    if (session.buffer.length > MAX_BUFFER_BYTES) {
+      this.failSession(session, "Renderer sent an oversized message.");
+      return;
+    }
+    let newline = session.buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = session.buffer.slice(0, newline);
+      session.buffer = session.buffer.slice(newline + 1);
+      if (line.length > MAX_LINE_BYTES) {
+        this.failSession(session, "Renderer sent an oversized message.");
+        return;
+      }
+      this.handleLine(session, line.trim());
+      if (this.session !== session) return;
+      newline = session.buffer.indexOf("\n");
+    }
+  }
+
+  private handleLine(session: ActiveSession, line: string): void {
+    if (line === "") return;
+    let event: unknown;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      this.failSession(session, "Renderer sent an invalid message.");
+      return;
+    }
+    if (typeof event !== "object" || event === null) {
+      this.failSession(session, "Renderer sent an invalid message.");
+      return;
+    }
+    const type = (event as { type?: unknown }).type;
+    if (type === "frame") {
+      const jpeg = (event as { jpeg?: unknown }).jpeg;
+      if (typeof jpeg !== "string" || jpeg.length === 0) {
+        this.failSession(session, "Renderer sent a frame without image data.");
+        return;
+      }
+      if (jpeg.length > PREVIEW_MAX_FRAME_BASE64 || !BASE64_PATTERN.test(jpeg)) {
+        this.failSession(session, "Renderer sent an oversized frame.");
+        return;
+      }
+      this.seq += 1;
+      session.lastJpeg = jpeg;
+      session.lastFrameAt = this.isoNow();
+      if (session.state === "starting") {
+        session.state = "running";
+        if (session.startupTimer) clearTimeout(session.startupTimer);
+        session.startupTimer = undefined;
+      }
+      return;
+    }
+    if (type === "error") {
+      const raw = (event as { message?: unknown }).message;
+      this.failSession(session, cleanMessage(raw, "Renderer reported an error."));
+      return;
+    }
+    // Unknown event types are ignored so newer renderers stay compatible.
+  }
+
+  private onChildClose(
+    session: ActiveSession,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ): void {
+    if (this.session !== session) return;
+    const expected = session.expectExit;
+    this.detach(session);
+    if (expected) {
+      void this.removeTempHome(session.tmpHome);
+      return;
+    }
+    const hint = stderrHint(session.stderrTail);
+    const ending =
+      code !== null ? `exit code ${code}` : signal !== null ? `signal ${signal}` : "exit";
+    this.lastError = {
+      message: `Renderer disconnected (${ending}).${hint}`,
+      at: this.isoNow(),
+    };
+    void this.removeTempHome(session.tmpHome);
+  }
+
+  /**
+   * Terminal renderer failure: record the error, detach so no further input is
+   * ingested, and reap the child. Detach-first keeps concurrent stops safe.
+   */
+  private failSession(session: ActiveSession, message: string): void {
+    if (this.session !== session) return;
+    this.lastError = { message, at: this.isoNow() };
+    this.reaping = this.shutdownDetached(session, message).finally(() => {
+      this.reaping = undefined;
+    });
+  }
+
+  private detach(session: ActiveSession): void {
+    if (this.session === session) this.session = undefined;
+    this.clearTimers(session);
+  }
+
+  /**
+   * Close stdin for a graceful exit, then escalate SIGTERM/SIGKILL on bounded
+   * waits. Detaches the session first so concurrent stops are no-ops.
+   */
+  private async shutdownDetached(session: ActiveSession, _reason: string): Promise<void> {
+    session.expectExit = true;
+    this.detach(session);
+    const { child } = session;
+    try {
+      child.stdin.end();
+    } catch {
+      // Already closed; fall through to the bounded signal escalation.
+    }
+    if (await this.waitForClose(child, this.gracefulMs)) {
+      await this.removeTempHome(session.tmpHome);
+      return;
+    }
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Already gone.
+    }
+    if (await this.waitForClose(child, this.termMs)) {
+      await this.removeTempHome(session.tmpHome);
+      return;
+    }
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already gone.
+    }
+    await this.waitForClose(child, this.killMs);
+    await this.removeTempHome(session.tmpHome);
+  }
+
+  private waitForClose(
+    child: ChildProcessWithoutNullStreams,
+    ms: number,
+  ): Promise<boolean> {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        child.off("close", onClose);
+        resolve(false);
+      }, Math.max(0, ms));
+      timer.unref();
+      const onClose = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      child.once("close", onClose);
+    });
+  }
+
+  private async checkRenderer(rendererPath: string): Promise<{ ok: true } | { ok: false; message: string }> {
+    try {
+      await access(rendererPath, constants.X_OK);
+      return { ok: true };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      const detail =
+        code === "ENOENT"
+          ? `executable not found (${rendererPath})`
+          : code === "EACCES"
+            ? `executable is not runnable (${rendererPath})`
+            : `cannot use ${rendererPath} (${shortError(error)})`;
+      return { ok: false, message: `Renderer unavailable: ${detail}.` };
+    }
+  }
+
+  private async removeTempHome(tmpHome: string): Promise<void> {
+    try {
+      await rm(tmpHome, { recursive: true, force: true });
+    } catch (error) {
+      console.error(`vesc-dashboard: failed to remove temp home ${tmpHome}`, error);
+    }
+  }
+
+  private startOk(session: ActiveSession): PreviewStartOutput {
+    return {
+      ok: true,
+      state: session.state,
+      mode: session.mode,
+      ...(session.port === undefined ? {} : { port: session.port }),
+      owner: session.owner,
+      startedAt: session.startedAt,
+      leaseUntil: new Date(session.leaseUntil).toISOString(),
+    };
+  }
+
+  private startFailed(
+    reason: "busy" | "unavailable",
+    message: string,
+    state: PreviewState,
+  ): PreviewStartOutput {
+    return { ok: false, reason, message, state };
+  }
+
+  private isoNow(): string {
+    return new Date(this.now()).toISOString();
+  }
+}
+
+function sameParams(session: ActiveSession, input: PreviewStartInput): boolean {
+  if (session.mode !== input.mode) return false;
+  if (input.mode === "tcp") return session.port === input.port;
+  return true;
+}
+
+function isValidPort(port: unknown): port is number {
+  return (
+    typeof port === "number" &&
+    Number.isInteger(port) &&
+    port >= PREVIEW_MIN_PORT &&
+    port <= PREVIEW_MAX_PORT
+  );
+}
+
+/**
+ * Minimal explicit child environment: temp HOME/XDG paths, no inherited
+ * secrets. PATH is constructed, never inherited: the running runtime's own
+ * node directory first (the bundled launcher is a node script with an
+ * `env node` shebang, and daemon node locations vary), then the system
+ * default directories.
+ */
+export function minimalChildEnv(tmpHome: string): NodeJS.ProcessEnv {
+  const dirs = [dirname(process.execPath), "/usr/local/bin", "/usr/bin", "/bin"];
+  return {
+    PATH: [...new Set(dirs)].join(":"),
+    HOME: tmpHome,
+    TMPDIR: tmpHome,
+    XDG_RUNTIME_DIR: tmpHome,
+    XDG_CACHE_HOME: tmpHome,
+    XDG_CONFIG_HOME: tmpHome,
+    XDG_DATA_HOME: tmpHome,
+  };
+}
+
+function cleanMessage(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const cleaned = value.replace(/\s+/g, " ").trim();
+  if (cleaned === "") return fallback;
+  return cleaned.slice(0, PREVIEW_MAX_MESSAGE);
+}
+
+function stderrHint(tail: string): string {
+  const lines = tail.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  const last = lines[lines.length - 1] ?? "";
+  if (last === "") return "";
+  const hint = last.length > STDERR_HINT_CHARS ? `${last.slice(0, STDERR_HINT_CHARS)}...` : last;
+  return ` Last output: ${hint}`;
+}
+
+function shortError(error: unknown): string {
+  if (error instanceof Error) return cleanMessage(error.message, "unknown error").slice(0, 160);
+  return cleanMessage(String(error), "unknown error").slice(0, 160);
+}

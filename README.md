@@ -11,8 +11,9 @@ The renderer downloads App QML, or Hardware QML when App QML is absent, from a
 direct VESC target and loads it into Qt on the Paseo host. Tap, click or drag
 inside the live image to operate the loaded QML. The floating **Full** button
 opens the same session full screen. Close it with **Close**, Android Back or Web
-Escape. The preview starts in portrait and follows the Paseo window orientation.
-The slider at the bottom scales the actual Qt viewport in both views.
+Escape. The viewport starts at a height suited to the Paseo window orientation.
+Drag the center grip on the lower edge up or down to change the actual Qt
+viewport height in either view. The width follows the available space in Paseo.
 
 The native transport permits identity, discovery, QML and telemetry requests.
 It also permits the known read requests of the VESC E-Bike UI.

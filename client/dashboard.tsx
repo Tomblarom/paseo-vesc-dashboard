@@ -3,9 +3,17 @@ import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import {
+  Pressable,
+  ScrollView,
+  Text,
+  View,
+  useWindowDimensions,
+  type LayoutChangeEvent,
+} from "react-native";
 import {
   PREVIEW_FRAME_POLL_MS,
+  PREVIEW_MIN_VIEWPORT,
   PREVIEW_STATUS_POLL_MS,
   previewFrame,
   previewPointer,
@@ -19,24 +27,25 @@ import {
 import { DashboardFullscreenModal } from "./fullscreen";
 import { PointerPreviewImage } from "./pointer-image";
 import { POINTER_HINT, usePreviewPointerSender, type PointerEventInput } from "./pointer";
-import { SCALE_SLIDER_HEIGHT, ScaleSlider } from "./scale-slider";
+import { ViewportFrame } from "./viewport-frame";
+import { VIEWPORT_HANDLE_PAD, ViewportHandle } from "./viewport-handle";
 import {
   VIEWPORT_BASE,
-  VIEWPORT_RESIZE_DEBOUNCE_MS,
-  clampScale,
+  VIEWPORT_RESIZE_INTERVAL_MS,
+  clampViewportHeight,
+  clampViewportWidth,
+  defaultViewportHeight,
   frameDimensions,
+  maxViewportHeight,
   orientationForWindow,
   retainedFrameDimensions,
-  scaleBounds,
-  scaledViewport,
   type ViewportSize,
 } from "./viewport";
-import { ViewportFrame } from "./viewport-frame";
 
 // Paseo may remount this panel when switching between wide and compact views.
-// Keep the owner and scale per workspace within this app instance so the
-// remounted panel can continue polling and resizing its current preview.
-const panelSessions = new Map<string, { owner: string; scale: number }>();
+// Keep the owner and manual height per host workspace within this app
+// instance so the remounted panel keeps polling and sizing its preview.
+const panelSessions = new Map<string, { owner: string; run?: string; manualHeight?: number }>();
 
 function newOwnerId(): string {
   let id = "";
@@ -123,7 +132,9 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const panel = useMemo(() => {
     const existing = panelSessions.get(key);
     if (existing) return existing;
-    const created = { owner: newOwnerId(), scale: 1 };
+    const created: { owner: string; run?: string; manualHeight?: number } = {
+      owner: newOwnerId(),
+    };
     panelSessions.set(key, created);
     return created;
   }, [key]);
@@ -131,11 +142,9 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const [notice, setNotice] = useState<string | undefined>(undefined);
   const [fullscreen, setFullscreen] = useState(false);
   const closeFullscreen = useCallback(() => setFullscreen(false), []);
-  const [scale, setScale] = useState(panel.scale);
-  const changeScale = (value: number) => {
-    panel.scale = value;
-    setScale(value);
-  };
+  const [manualHeight, setManualHeight] = useState<number | undefined>(panel.manualHeight);
+  const [panelWidth, setPanelWidth] = useState(0);
+  const [modalWidth, setModalWidth] = useState(0);
 
   const callStart = useRpc(previewStart);
   const callStop = useRpc(previewStop);
@@ -148,12 +157,16 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const orientation = orientationForWindow(windowWidth, windowHeight);
   const base = VIEWPORT_BASE[orientation];
-  const bounds = useMemo(() => scaleBounds(base), [base.width, base.height]);
-  const clampedScale = clampScale(scale, bounds);
-  const desired = useMemo(
-    () => scaledViewport(base, clampedScale),
-    [base.width, base.height, clampedScale],
-  );
+  // Qt width always follows measured available width, never a preset. In
+  // fullscreen the modal body is the available width.
+  const measuredWidth = fullscreen && modalWidth > 0 ? modalWidth : panelWidth;
+  const measured = measuredWidth > 0;
+  const width = measured ? clampViewportWidth(measuredWidth) : base.width;
+  const defaultHeight = defaultViewportHeight(width, orientation);
+  const height =
+    manualHeight === undefined ? defaultHeight : clampViewportHeight(manualHeight, width);
+  const desired: ViewportSize = useMemo(() => ({ width, height }), [width, height]);
+  const maxHeight = maxViewportHeight(width);
 
   const styles = useMemo(
     () => ({
@@ -181,6 +194,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
       },
       previewPlaceholder: {
         width: "100%" as const,
+        aspectRatio: base.width / base.height,
         backgroundColor: theme.colors.surface1,
         borderColor: theme.colors.border,
         borderWidth: 1,
@@ -196,7 +210,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
       fullscreenFab: {
         position: "absolute" as const,
         right: 12,
-        bottom: SCALE_SLIDER_HEIGHT + 12,
+        bottom: VIEWPORT_HANDLE_PAD + 12,
         paddingVertical: 8,
         paddingHorizontal: 12,
         borderRadius: 16,
@@ -208,7 +222,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         fontSize: 13,
       },
     }),
-    [theme, layout.compact],
+    [theme, layout.compact, base.width, base.height],
   );
 
   const buttonColors = useMemo(
@@ -260,10 +274,6 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const previewStyle = useMemo(
     () => ({ ...styles.preview, aspectRatio: frameDims.width / frameDims.height }),
     [styles.preview, frameDims.width, frameDims.height],
-  );
-  const placeholderStyle = useMemo(
-    () => ({ ...styles.previewPlaceholder, aspectRatio: desired.width / desired.height }),
-    [styles.previewPlaceholder, desired.width, desired.height],
   );
 
   const refresh = () => {
@@ -334,16 +344,33 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     call: callPointer,
   });
 
-  // Drive the actual Qt viewport from window orientation and scale. Resize
-  // calls coalesce through debounce plus skip-unchanged per run, so window
-  // drags and slider sweeps send one trailing resize.
+  // A manual height belongs to its run: a new run resets to orientation
+  // defaults, while a remount within the same run keeps the cached height.
+  useEffect(() => {
+    if (runStartedAt === undefined) return;
+    if (panel.run !== undefined && panel.run !== runStartedAt) {
+      panel.run = runStartedAt;
+      panel.manualHeight = undefined;
+      setManualHeight(undefined);
+    } else if (panel.run === undefined) {
+      panel.run = runStartedAt;
+    }
+  }, [runStartedAt, panel]);
+
+  const updateManualHeight = (next: number) => {
+    panel.manualHeight = next;
+    setManualHeight(next);
+  };
+
+  // Drive the actual Qt viewport from measured width and handle height.
+  // Coalesce changes between frames while keeping the image moving during a drag.
   const resizeRef = useRef(resizeViewport.mutate);
   resizeRef.current = resizeViewport.mutate;
-  const lastResizeRef = useRef<{ run: string; width: number; height: number } | undefined>(
+  const lastResizeRef = useRef<{ run: string; width: number; height: number; sentAt: number } | undefined>(
     undefined,
   );
   useEffect(() => {
-    if (!interactive || runStartedAt === undefined) return;
+    if (!interactive || runStartedAt === undefined || !measured) return;
     const last = lastResizeRef.current;
     if (
       last?.run === runStartedAt &&
@@ -354,12 +381,15 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     }
     const run = runStartedAt;
     const size = desired;
+    const delay = last?.run === run
+      ? Math.max(0, VIEWPORT_RESIZE_INTERVAL_MS - (Date.now() - last.sentAt))
+      : 0;
     const timer = setTimeout(() => {
-      lastResizeRef.current = { run, width: size.width, height: size.height };
+      lastResizeRef.current = { run, ...size, sentAt: Date.now() };
       resizeRef.current({ size, startedAt: run });
-    }, VIEWPORT_RESIZE_DEBOUNCE_MS);
+    }, delay);
     return () => clearTimeout(timer);
-  }, [interactive, runStartedAt, desired.width, desired.height]);
+  }, [interactive, runStartedAt, measured, desired.width, desired.height]);
 
   const dotColor =
     remoteState === "running"
@@ -390,6 +420,10 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const handlePointerEvent = (event: PointerEventInput) => {
     if (!interactive) return;
     pointerSender.push(event);
+  };
+
+  const onPanelLayout = (event: LayoutChangeEvent) => {
+    setPanelWidth(event.nativeEvent.layout.width);
   };
 
   return (
@@ -446,26 +480,29 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
             ) : null}
           </View>
 
-          <View style={{ gap: 8 }}>
+          <View style={{ gap: 8 }} onLayout={onPanelLayout}>
             {imageSource ? (
               <>
                 <ViewportFrame theme={theme}>
-                  <PointerPreviewImage
-                    source={imageSource}
-                    style={previewStyle}
-                    accessibilityLabel="Live dashboard frame"
-                    interactive={interactive}
-                    onPointerEvent={handlePointerEvent}
-                    testID="preview-image"
-                  />
-                  <ScaleSlider
-                    theme={theme}
-                    value={clampedScale}
-                    min={bounds.min}
-                    max={bounds.max}
-                    disabled={!interactive}
-                    onChange={changeScale}
-                  />
+                  <View style={{ paddingBottom: VIEWPORT_HANDLE_PAD }}>
+                    <PointerPreviewImage
+                      source={imageSource}
+                      style={previewStyle}
+                      accessibilityLabel="Live dashboard frame"
+                      interactive={interactive}
+                      onPointerEvent={handlePointerEvent}
+                      testID="preview-image"
+                    />
+                    <ViewportHandle
+                      theme={theme}
+                      height={desired.height}
+                      minHeight={PREVIEW_MIN_VIEWPORT}
+                      maxHeight={maxHeight}
+                      pointsPerPixel={measured ? frameDims.width / measuredWidth : 1}
+                      disabled={!interactive}
+                      onChange={updateManualHeight}
+                    />
+                  </View>
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="Open full screen preview"
@@ -479,12 +516,11 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
                 {interactive ? <Text style={styles.muted}>{POINTER_HINT}</Text> : null}
               </>
             ) : (
-              <View style={placeholderStyle}>
+              <View style={styles.previewPlaceholder}>
                 <Text style={errored ? styles.errorText : styles.muted}>{placeholderLine}</Text>
               </View>
             )}
           </View>
-
         </View>
       </ScrollView>
       <DashboardFullscreenModal
@@ -494,16 +530,17 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         compact={layout.compact}
         imageSource={imageSource}
         previewStyle={previewStyle}
-        placeholderAspect={desired.width / desired.height}
+        placeholderAspect={base.width / base.height}
         frameSize={frameDims}
         interactive={interactive}
         onPointerEvent={handlePointerEvent}
         hint={POINTER_HINT}
-        scale={clampedScale}
-        scaleMin={bounds.min}
-        scaleMax={bounds.max}
-        sliderDisabled={!interactive}
-        onScaleChange={changeScale}
+        height={desired.height}
+        minHeight={PREVIEW_MIN_VIEWPORT}
+        maxHeight={maxHeight}
+        handleDisabled={!interactive}
+        onHeightChange={updateManualHeight}
+        onViewportWidth={setModalWidth}
       />
     </>
   );

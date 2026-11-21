@@ -19,65 +19,49 @@ export const VIEWPORT_BASE: Record<ViewportOrientation, ViewportSize> = {
   landscape: { width: 800, height: 480 },
 };
 
-export const VIEWPORT_SCALE_STEP = 0.1;
-export const VIEWPORT_RESIZE_DEBOUNCE_MS = 300;
+/** Default width/height ratio per orientation, from the base sizes. */
+export const VIEWPORT_ASPECT: Record<ViewportOrientation, number> = {
+  portrait: VIEWPORT_BASE.portrait.width / VIEWPORT_BASE.portrait.height,
+  landscape: VIEWPORT_BASE.landscape.width / VIEWPORT_BASE.landscape.height,
+};
+
+export const VIEWPORT_HEIGHT_STEP = 40;
+export const VIEWPORT_RESIZE_INTERVAL_MS = 150;
 
 /** Landscape only when the window is strictly wider than tall. */
 export function orientationForWindow(width: number, height: number): ViewportOrientation {
   return width > height ? "landscape" : "portrait";
 }
 
-function clampSide(pixels: number): number {
-  return Math.min(PREVIEW_MAX_VIEWPORT, Math.max(PREVIEW_MIN_VIEWPORT, pixels));
+/** Clamp a measured panel width into the protocol side bounds. */
+export function clampViewportWidth(measured: number): number {
+  if (!Number.isFinite(measured)) return VIEWPORT_BASE.portrait.width;
+  return Math.min(PREVIEW_MAX_VIEWPORT, Math.max(PREVIEW_MIN_VIEWPORT, Math.round(measured)));
+}
+
+/** Largest viewport height for a width: side bound plus pixel budget. */
+export function maxViewportHeight(width: number): number {
+  const w = Math.max(1, Math.min(PREVIEW_MAX_VIEWPORT, Math.floor(width)));
+  return Math.min(PREVIEW_MAX_VIEWPORT, Math.floor(PREVIEW_MAX_VIEWPORT_PIXELS / w));
 }
 
 /**
- * Scale a base viewport, preserving aspect and staying within the side and
- * total-pixel bounds. Whole pixels; the budget shrink keeps the ratio.
+ * Clamp a viewport height into the side bounds and the total-pixel budget
+ * for the given (already side-clamped) width.
  */
-export function scaledViewport(base: ViewportSize, scale: number): ViewportSize {
-  const width = clampSide(Math.round(base.width * scale));
-  const height = clampSide(Math.round(base.height * scale));
-  if (width * height <= PREVIEW_MAX_VIEWPORT_PIXELS) return { width, height };
-  const factor = Math.sqrt(PREVIEW_MAX_VIEWPORT_PIXELS / (width * height));
-  return {
-    width: clampSide(Math.floor(width * factor)),
-    height: clampSide(Math.floor(height * factor)),
-  };
+export function clampViewportHeight(height: number, width: number): number {
+  const max = maxViewportHeight(width);
+  if (!Number.isFinite(height)) return Math.max(PREVIEW_MIN_VIEWPORT, Math.min(max, 800));
+  return Math.min(max, Math.max(PREVIEW_MIN_VIEWPORT, Math.round(height)));
 }
 
-export interface ScaleBounds {
-  min: number;
-  max: number;
-}
-
-/**
- * Usable 1-decimal scale range for a base size: the short side stays in
- * bounds at min, and sides plus total pixels stay in bounds at max.
- */
-export function scaleBounds(base: ViewportSize): ScaleBounds {
-  const shortSide = Math.max(1, Math.min(base.width, base.height));
-  const min = Math.ceil((PREVIEW_MIN_VIEWPORT / shortSide) * 10) / 10;
-  const continuous = Math.min(
-    PREVIEW_MAX_VIEWPORT / Math.max(1, base.width),
-    PREVIEW_MAX_VIEWPORT / Math.max(1, base.height),
-    Math.sqrt(PREVIEW_MAX_VIEWPORT_PIXELS / Math.max(1, base.width * base.height)),
-  );
-  let max = Math.floor(continuous * 10) / 10;
-  while (max > min) {
-    const size = scaledViewport(base, max);
-    if (size.width * size.height <= PREVIEW_MAX_VIEWPORT_PIXELS) break;
-    max = Math.round((max - VIEWPORT_SCALE_STEP) * 10) / 10;
-  }
-  return { min, max: Math.max(min, max) };
-}
-
-/** Snap a scale to the step and clamp it into bounds. */
-export function clampScale(scale: number, bounds: ScaleBounds): number {
-  if (!Number.isFinite(scale)) return 1;
-  const snapped = Math.round(scale / VIEWPORT_SCALE_STEP) * VIEWPORT_SCALE_STEP;
-  const rounded = Math.round(snapped * 10) / 10;
-  return Math.min(bounds.max, Math.max(bounds.min, rounded));
+/** Default height for a measured width: orientation proportions, in bounds. */
+export function defaultViewportHeight(
+  measuredWidth: number,
+  orientation: ViewportOrientation,
+): number {
+  const width = clampViewportWidth(measuredWidth);
+  return clampViewportHeight(Math.round(width / VIEWPORT_ASPECT[orientation]), width);
 }
 
 /**

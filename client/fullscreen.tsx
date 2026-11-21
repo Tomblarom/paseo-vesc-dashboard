@@ -13,9 +13,9 @@ import {
 } from "react-native";
 import { PointerPreviewImage } from "./pointer-image";
 import type { PointerEventInput } from "./pointer";
-import { SCALE_SLIDER_HEIGHT, ScaleSlider } from "./scale-slider";
 import { fitContain, type ViewportSize } from "./viewport";
 import { ViewportFrame } from "./viewport-frame";
+import { VIEWPORT_HANDLE_PAD, ViewportHandle } from "./viewport-handle";
 import { onWebEscape } from "./web";
 
 interface ChipProps {
@@ -63,22 +63,21 @@ export interface DashboardFullscreenModalProps {
   interactive: boolean;
   onPointerEvent: (event: PointerEventInput) => void;
   hint: string;
-  scale: number;
-  scaleMin: number;
-  scaleMax: number;
-  sliderDisabled: boolean;
-  onScaleChange: (value: number) => void;
+  height: number;
+  minHeight: number;
+  maxHeight: number;
+  handleDisabled: boolean;
+  onHeightChange: (height: number) => void;
+  onViewportWidth: (width: number) => void;
 }
 
 /**
  * Full-screen preview covering the app. Android Back closes via the modal,
  * and Web Escape closes before the workspace handles shortcuts. The panel
- * stays mounted underneath, so ownership,
- * polling, and the current preview survive opening and closing. The image
- * fits the available width and height preserving aspect, so the scale slider
- * below it stays reachable without scrolling. The viewport scale slider
- * shares its state with the panel, and the close control sits below the
- * Android status bar inset.
+ * stays mounted underneath, so ownership, polling, and the current preview
+ * survive opening and closing. The image fits the available width and height
+ * preserving aspect. The height handle shares its state with the panel, and
+ * the close control sits below the Android status bar inset.
  */
 export function DashboardFullscreenModal({
   visible,
@@ -92,24 +91,27 @@ export function DashboardFullscreenModal({
   interactive,
   onPointerEvent,
   hint,
-  scale,
-  scaleMin,
-  scaleMax,
-  sliderDisabled,
-  onScaleChange,
+  height,
+  minHeight,
+  maxHeight,
+  handleDisabled,
+  onHeightChange,
+  onViewportWidth,
 }: DashboardFullscreenModalProps) {
   const [body, setBody] = useState({ width: 0, height: 0 });
   useEffect(() => (visible ? onWebEscape(onClose) : undefined), [visible, onClose]);
   const onBodyLayout = (event: LayoutChangeEvent) => {
     const { width, height } = event.nativeEvent.layout;
     setBody({ width, height });
+    onViewportWidth(width);
   };
   const measured = body.width > 0 && body.height > 0;
-  const reserve = SCALE_SLIDER_HEIGHT + 12 + (interactive ? 30 : 0);
+  const reserve = VIEWPORT_HANDLE_PAD + 12 + (interactive ? 30 : 0);
   const fitted = measured ? fitContain(frameSize, body.width, body.height - reserve) : undefined;
   const imageStyle: ViewStyle = fitted
     ? { width: fitted.width, height: fitted.height, backgroundColor: theme.colors.surface1 }
     : previewStyle;
+  const pointsPerPixel = fitted && fitted.height > 0 ? frameSize.height / fitted.height : 1;
 
   const pad = compact ? 16 : 24;
   const styles = useMemo(
@@ -164,7 +166,13 @@ export function DashboardFullscreenModal({
             {imageSource ? (
               <>
                 <ViewportFrame theme={theme}>
-                  <View style={{ alignItems: "center" }}>
+                  <View
+                    style={{
+                      width: "100%",
+                      alignItems: "center",
+                      paddingBottom: VIEWPORT_HANDLE_PAD,
+                    }}
+                  >
                     <PointerPreviewImage
                       source={imageSource}
                       style={imageStyle}
@@ -173,15 +181,16 @@ export function DashboardFullscreenModal({
                       onPointerEvent={onPointerEvent}
                       testID="preview-image-fullscreen"
                     />
+                    <ViewportHandle
+                      theme={theme}
+                      height={height}
+                      minHeight={minHeight}
+                      maxHeight={maxHeight}
+                      pointsPerPixel={pointsPerPixel}
+                      disabled={handleDisabled}
+                      onChange={onHeightChange}
+                    />
                   </View>
-                  <ScaleSlider
-                    theme={theme}
-                    value={scale}
-                    min={scaleMin}
-                    max={scaleMax}
-                    disabled={sliderDisabled}
-                    onChange={onScaleChange}
-                  />
                 </ViewportFrame>
                 {interactive ? <Text style={styles.muted}>{hint}</Text> : null}
               </>

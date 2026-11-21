@@ -26,8 +26,8 @@ interface PointerPreviewImageProps {
  * Live preview image with single-pointer press/move/release/cancel capture.
  * Uses the cross-platform responder API (Web and Android). The view claims
  * the responder only for touches starting on the image while `interactive`,
- * and refuses termination mid-gesture, so the surrounding ScrollView keeps
- * scrolling everywhere else but cannot steal an active drag on the image.
+ * and refuses termination mid-gesture, so parents cannot steal an active
+ * drag on the image while sibling controls keep working around it.
  */
 export function PointerPreviewImage({
   source,

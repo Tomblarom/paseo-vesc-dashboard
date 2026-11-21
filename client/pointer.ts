@@ -12,8 +12,6 @@ export const POINTER_MAX_EVENTS_PER_RPC = 12;
 export const POINTER_MOVE_THROTTLE_MS = 32;
 export const POINTER_MAX_PENDING_EVENTS = POINTER_MAX_EVENTS_PER_RPC * 2;
 
-export const POINTER_HINT = "Touch to interact.";
-
 export function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }

@@ -5,10 +5,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
-  ScrollView,
   Text,
   View,
-  useWindowDimensions,
   type LayoutChangeEvent,
 } from "react-native";
 import {
@@ -26,26 +24,32 @@ import {
 } from "../shared/preview";
 import { DashboardFullscreenModal } from "./fullscreen";
 import { PointerPreviewImage } from "./pointer-image";
-import { POINTER_HINT, usePreviewPointerSender, type PointerEventInput } from "./pointer";
+import { usePreviewPointerSender, type PointerEventInput } from "./pointer";
 import { ViewportFrame } from "./viewport-frame";
-import { VIEWPORT_HANDLE_PAD, ViewportHandle } from "./viewport-handle";
+import { ViewportHandle } from "./viewport-handle";
 import {
-  VIEWPORT_BASE,
   VIEWPORT_RESIZE_INTERVAL_MS,
   clampViewportHeight,
   clampViewportWidth,
-  defaultViewportHeight,
+  fitContain,
   frameDimensions,
-  maxViewportHeight,
-  orientationForWindow,
+  frameInterior,
   retainedFrameDimensions,
   type ViewportSize,
 } from "./viewport";
 
 // Paseo may remount this panel when switching between wide and compact views.
-// Keep the owner and manual height per host workspace within this app
-// instance so the remounted panel keeps polling and sizing its preview.
-const panelSessions = new Map<string, { owner: string; run?: string; manualHeight?: number }>();
+// Keep the owner, run, manual height, and refit basis per host workspace
+// within this app instance so the remounted panel keeps polling and sizing
+// its preview.
+interface PanelSession {
+  owner: string;
+  run?: string;
+  manualHeight?: number;
+  basisH?: number;
+}
+
+const panelSessions = new Map<string, PanelSession>();
 
 function newOwnerId(): string {
   let id = "";
@@ -132,9 +136,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const panel = useMemo(() => {
     const existing = panelSessions.get(key);
     if (existing) return existing;
-    const created: { owner: string; run?: string; manualHeight?: number } = {
-      owner: newOwnerId(),
-    };
+    const created: PanelSession = { owner: newOwnerId() };
     panelSessions.set(key, created);
     return created;
   }, [key]);
@@ -143,8 +145,8 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const [fullscreen, setFullscreen] = useState(false);
   const closeFullscreen = useCallback(() => setFullscreen(false), []);
   const [manualHeight, setManualHeight] = useState<number | undefined>(panel.manualHeight);
-  const [panelWidth, setPanelWidth] = useState(0);
-  const [modalWidth, setModalWidth] = useState(0);
+  const [bodySize, setBodySize] = useState({ width: 0, height: 0 });
+  const [modalBody, setModalBody] = useState({ width: 0, height: 0 });
 
   const callStart = useRpc(previewStart);
   const callStop = useRpc(previewStop);
@@ -154,26 +156,38 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const callResize = useRpc(previewResize);
   const queryClient = useQueryClient();
 
-  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
-  const orientation = orientationForWindow(windowWidth, windowHeight);
-  const base = VIEWPORT_BASE[orientation];
-  // Qt width always follows measured available width, never a preset. In
-  // fullscreen the modal body is the available width.
-  const measuredWidth = fullscreen && modalWidth > 0 ? modalWidth : panelWidth;
-  const measured = measuredWidth > 0;
-  const width = measured ? clampViewportWidth(measuredWidth) : base.width;
-  const defaultHeight = defaultViewportHeight(width, orientation);
-  const height =
-    manualHeight === undefined ? defaultHeight : clampViewportHeight(manualHeight, width);
+  // Qt size follows measured interior area, never a preset. The panel body
+  // is flex-allocated below the controls, so measuring it cannot
+  // self-trigger on image changes. In fullscreen the modal body is the
+  // available area, for both width and auto height; a manual height stays
+  // shared and clamped across the toggle.
+  const bodyW = bodySize.width;
+  const bodyH = bodySize.height;
+  const availW = frameInterior(bodyW);
+  const availH = frameInterior(bodyH);
+  const modalAvailW = modalBody.width > 0 ? frameInterior(modalBody.width) : availW;
+  const modalAvailH = modalBody.height > 0 ? frameInterior(modalBody.height) : availH;
+  const effW = fullscreen ? modalAvailW : availW;
+  const effH = fullscreen ? modalAvailH : availH;
+  const measured = effW > 0 && effH > 0;
+  const width = measured ? clampViewportWidth(effW) : 0;
+  const height = measured ? clampViewportHeight(Math.min(manualHeight ?? effH, effH), width) : 0;
   const desired: ViewportSize = useMemo(() => ({ width, height }), [width, height]);
-  const maxHeight = maxViewportHeight(width);
+  const maxHeight = measured ? clampViewportHeight(availH, width) : 0;
+  const modalMaxHeight = measured
+    ? clampViewportHeight(modalAvailH, clampViewportWidth(modalAvailW))
+    : 0;
 
+  const pad = layout.compact ? 16 : 24;
   const styles = useMemo(
     () => ({
-      content: {
-        padding: layout.compact ? 16 : 24,
-        gap: layout.compact ? 12 : 16,
+      root: {
+        flex: 1,
         backgroundColor: theme.colors.surface0,
+        paddingHorizontal: pad,
+        paddingTop: pad,
+        paddingBottom: 0,
+        gap: layout.compact ? 12 : 16,
       },
       card: {
         backgroundColor: theme.colors.surface1,
@@ -193,8 +207,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         borderRadius: 8,
       },
       previewPlaceholder: {
-        width: "100%" as const,
-        aspectRatio: base.width / base.height,
+        flex: 1,
         backgroundColor: theme.colors.surface1,
         borderColor: theme.colors.border,
         borderWidth: 1,
@@ -210,11 +223,12 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
       fullscreenFab: {
         position: "absolute" as const,
         right: 12,
-        bottom: VIEWPORT_HANDLE_PAD + 12,
+        bottom: 12,
         paddingVertical: 8,
         paddingHorizontal: 12,
         borderRadius: 16,
         backgroundColor: theme.colors.accent,
+        opacity: 0.5,
       },
       fullscreenFabText: {
         color: theme.colors.accentForeground,
@@ -222,7 +236,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         fontSize: 13,
       },
     }),
-    [theme, layout.compact, base.width, base.height],
+    [theme, layout.compact, pad],
   );
 
   const buttonColors = useMemo(
@@ -271,10 +285,19 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     [jpeg],
   );
   const frameDims = frameDimensions(frame);
+  const fitted = fitContain(frameDims, availW, availH);
   const previewStyle = useMemo(
     () => ({ ...styles.preview, aspectRatio: frameDims.width / frameDims.height }),
     [styles.preview, frameDims.width, frameDims.height],
   );
+  const imageStyle = useMemo(
+    () =>
+      measured
+        ? { width: fitted.width, height: fitted.height, backgroundColor: theme.colors.surface1 }
+        : previewStyle,
+    [measured, fitted.width, fitted.height, theme.colors.surface1, previewStyle],
+  );
+  const pointsPerPixel = measured && fitted.height > 0 ? frameDims.height / fitted.height : 1;
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["vesc-dashboard"] });
@@ -344,8 +367,8 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     call: callPointer,
   });
 
-  // A manual height belongs to its run: a new run resets to orientation
-  // defaults, while a remount within the same run keeps the cached height.
+  // A manual height belongs to its run: a new run resets to auto-refit,
+  // while a remount within the same run keeps the panel entry.
   useEffect(() => {
     if (runStartedAt === undefined) return;
     if (panel.run !== undefined && panel.run !== runStartedAt) {
@@ -357,12 +380,28 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     }
   }, [runStartedAt, panel]);
 
+  // External height changes (and opening) refit to fill the visible area. A
+  // pure width change leaves a manual height alone. The flex-allocated body
+  // never depends on the image, so refits cannot self-trigger.
+  useEffect(() => {
+    if (bodyH <= 0) return;
+    if (panel.basisH === undefined) {
+      panel.basisH = bodyH;
+      return;
+    }
+    if (bodyH !== panel.basisH) {
+      panel.basisH = bodyH;
+      panel.manualHeight = undefined;
+      setManualHeight(undefined);
+    }
+  }, [bodyH, panel]);
+
   const updateManualHeight = (next: number) => {
     panel.manualHeight = next;
     setManualHeight(next);
   };
 
-  // Drive the actual Qt viewport from measured width and handle height.
+  // Drive the actual Qt viewport from measured width and auto/drag height.
   // Coalesce changes between frames while keeping the image moving during a drag.
   const resizeRef = useRef(resizeViewport.mutate);
   resizeRef.current = resizeViewport.mutate;
@@ -422,107 +461,112 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     pointerSender.push(event);
   };
 
-  const onPanelLayout = (event: LayoutChangeEvent) => {
-    setPanelWidth(event.nativeEvent.layout.width);
+  const onBodyLayout = (event: LayoutChangeEvent) => {
+    const width = Math.round(event.nativeEvent.layout.width);
+    const height = Math.round(event.nativeEvent.layout.height);
+    setBodySize((previous) =>
+      previous.width === width && previous.height === height ? previous : { width, height },
+    );
+  };
+
+  const onViewportLayout = (size: ViewportSize) => {
+    setModalBody((previous) =>
+      previous.width === size.width && previous.height === size.height ? previous : size,
+    );
   };
 
   return (
     <>
-      <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-        <View style={styles.content}>
-          <View style={styles.card}>
-            <View style={styles.row}>
-              <View
-                accessibilityLabel={`Status: ${remoteState}`}
-                style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: dotColor }}
-              />
-              <Text style={errored ? styles.errorText : styles.body}>{statusLine}</Text>
-            </View>
-            {ownedByOther ? (
-              <Text style={styles.muted}>
-                Owned by another session. Stop is disabled until it releases the preview.
-              </Text>
-            ) : null}
-            {notice && !errored ? <Text style={styles.errorText}>{notice}</Text> : null}
-          </View>
-
-          <View style={styles.buttons}>
-            <ActionButton
-              title="Connect VESC"
-              pendingTitle="Connecting…"
-              pending={connectVesc.isPending}
-              disabled={busy || active}
-              primary
-              colors={buttonColors}
-              onPress={() => connectVesc.mutate()}
-              accessibilityLabel="Connect VESC preview"
+      <View style={styles.root}>
+        <View style={styles.card}>
+          <View style={styles.row}>
+            <View
+              accessibilityLabel={`Status: ${remoteState}`}
+              style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: dotColor }}
             />
-            <ActionButton
-              title="Simulator"
-              pendingTitle="Starting…"
-              pending={startSimulator.isPending}
-              disabled={busy || active}
-              primary
-              colors={buttonColors}
-              onPress={() => startSimulator.mutate()}
-              accessibilityLabel="Start simulator preview"
-            />
-            {active || errored ? (
-              <ActionButton
-                title="Stop"
-                pendingTitle="Stopping…"
-                pending={stopPreview.isPending}
-                disabled={busy || ownedByOther}
-                colors={buttonColors}
-                onPress={() => stopPreview.mutate()}
-                accessibilityLabel="Stop preview"
-              />
-            ) : null}
+            <Text style={errored ? styles.errorText : styles.body}>{statusLine}</Text>
           </View>
-
-          <View style={{ gap: 8 }} onLayout={onPanelLayout}>
-            {imageSource ? (
-              <>
-                <ViewportFrame theme={theme}>
-                  <View style={{ paddingBottom: VIEWPORT_HANDLE_PAD }}>
-                    <PointerPreviewImage
-                      source={imageSource}
-                      style={previewStyle}
-                      accessibilityLabel="Live dashboard frame"
-                      interactive={interactive}
-                      onPointerEvent={handlePointerEvent}
-                      testID="preview-image"
-                    />
-                    <ViewportHandle
-                      theme={theme}
-                      height={desired.height}
-                      minHeight={PREVIEW_MIN_VIEWPORT}
-                      maxHeight={maxHeight}
-                      pointsPerPixel={measured ? frameDims.width / measuredWidth : 1}
-                      disabled={!interactive}
-                      onChange={updateManualHeight}
-                    />
-                  </View>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Open full screen preview"
-                    testID="fullscreen-open"
-                    onPress={() => setFullscreen(true)}
-                    style={styles.fullscreenFab}
-                  >
-                    <Text style={styles.fullscreenFabText}>Full</Text>
-                  </Pressable>
-                </ViewportFrame>
-                {interactive ? <Text style={styles.muted}>{POINTER_HINT}</Text> : null}
-              </>
-            ) : (
-              <View style={styles.previewPlaceholder}>
-                <Text style={errored ? styles.errorText : styles.muted}>{placeholderLine}</Text>
-              </View>
-            )}
-          </View>
+          {ownedByOther ? (
+            <Text style={styles.muted}>
+              Owned by another session. Stop is disabled until it releases the preview.
+            </Text>
+          ) : null}
+          {notice && !errored ? <Text style={styles.errorText}>{notice}</Text> : null}
         </View>
-      </ScrollView>
+
+        <View style={styles.buttons}>
+          <ActionButton
+            title="Connect VESC"
+            pendingTitle="Connecting…"
+            pending={connectVesc.isPending}
+            disabled={busy || active}
+            primary
+            colors={buttonColors}
+            onPress={() => connectVesc.mutate()}
+            accessibilityLabel="Connect VESC preview"
+          />
+          <ActionButton
+            title="Simulator"
+            pendingTitle="Starting…"
+            pending={startSimulator.isPending}
+            disabled={busy || active}
+            primary
+            colors={buttonColors}
+            onPress={() => startSimulator.mutate()}
+            accessibilityLabel="Start simulator preview"
+          />
+          {active || errored ? (
+            <ActionButton
+              title="Stop"
+              pendingTitle="Stopping…"
+              pending={stopPreview.isPending}
+              disabled={busy || ownedByOther}
+              colors={buttonColors}
+              onPress={() => stopPreview.mutate()}
+              accessibilityLabel="Stop preview"
+            />
+          ) : null}
+        </View>
+
+        <View testID="viewport-available" style={{ flex: 1 }} onLayout={onBodyLayout}>
+          {imageSource ? (
+            <ViewportFrame theme={theme}>
+              <View style={{ width: "100%", alignItems: "center" }}>
+                <PointerPreviewImage
+                  source={imageSource}
+                  style={imageStyle}
+                  accessibilityLabel="Live dashboard frame"
+                  interactive={interactive}
+                  onPointerEvent={handlePointerEvent}
+                  testID="preview-image"
+                />
+                <ViewportHandle
+                  theme={theme}
+                  height={desired.height}
+                  minHeight={PREVIEW_MIN_VIEWPORT}
+                  maxHeight={Math.max(PREVIEW_MIN_VIEWPORT, maxHeight)}
+                  pointsPerPixel={pointsPerPixel}
+                  disabled={!interactive}
+                  onChange={updateManualHeight}
+                />
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Open full screen preview"
+                testID="fullscreen-open"
+                onPress={() => setFullscreen(true)}
+                style={styles.fullscreenFab}
+              >
+                <Text style={styles.fullscreenFabText}>Full</Text>
+              </Pressable>
+            </ViewportFrame>
+          ) : (
+            <View style={styles.previewPlaceholder}>
+              <Text style={errored ? styles.errorText : styles.muted}>{placeholderLine}</Text>
+            </View>
+          )}
+        </View>
+      </View>
       <DashboardFullscreenModal
         visible={fullscreen}
         onClose={closeFullscreen}
@@ -530,17 +574,15 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         compact={layout.compact}
         imageSource={imageSource}
         previewStyle={previewStyle}
-        placeholderAspect={base.width / base.height}
         frameSize={frameDims}
         interactive={interactive}
         onPointerEvent={handlePointerEvent}
-        hint={POINTER_HINT}
         height={desired.height}
         minHeight={PREVIEW_MIN_VIEWPORT}
-        maxHeight={maxHeight}
+        maxHeight={Math.max(PREVIEW_MIN_VIEWPORT, modalMaxHeight)}
         handleDisabled={!interactive}
         onHeightChange={updateManualHeight}
-        onViewportWidth={setModalWidth}
+        onViewportLayout={onViewportLayout}
       />
     </>
   );

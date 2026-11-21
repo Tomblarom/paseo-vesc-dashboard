@@ -4,7 +4,6 @@ import {
   Modal,
   Platform,
   Pressable,
-  ScrollView,
   StatusBar,
   Text,
   View,
@@ -13,9 +12,9 @@ import {
 } from "react-native";
 import { PointerPreviewImage } from "./pointer-image";
 import type { PointerEventInput } from "./pointer";
-import { fitContain, type ViewportSize } from "./viewport";
+import { fitContain, frameInterior, type ViewportSize } from "./viewport";
 import { ViewportFrame } from "./viewport-frame";
-import { VIEWPORT_HANDLE_PAD, ViewportHandle } from "./viewport-handle";
+import { ViewportHandle } from "./viewport-handle";
 import { onWebEscape } from "./web";
 
 interface ChipProps {
@@ -58,26 +57,24 @@ export interface DashboardFullscreenModalProps {
   compact: boolean;
   imageSource: { uri: string } | undefined;
   previewStyle: ViewStyle;
-  placeholderAspect: number;
   frameSize: ViewportSize;
   interactive: boolean;
   onPointerEvent: (event: PointerEventInput) => void;
-  hint: string;
   height: number;
   minHeight: number;
   maxHeight: number;
   handleDisabled: boolean;
   onHeightChange: (height: number) => void;
-  onViewportWidth: (width: number) => void;
+  onViewportLayout: (size: ViewportSize) => void;
 }
 
 /**
  * Full-screen preview covering the app. Android Back closes via the modal,
  * and Web Escape closes before the workspace handles shortcuts. The panel
  * stays mounted underneath, so ownership, polling, and the current preview
- * survive opening and closing. The image fits the available width and height
- * preserving aspect. The height handle shares its state with the panel, and
- * the close control sits below the Android status bar inset.
+ * survive opening and closing. The image fits the flex-allocated body
+ * preserving aspect with no scrolling, the edge grip shares its state with
+ * the panel, and the close control sits below the Android status bar inset.
  */
 export function DashboardFullscreenModal({
   visible,
@@ -86,28 +83,30 @@ export function DashboardFullscreenModal({
   compact,
   imageSource,
   previewStyle,
-  placeholderAspect,
   frameSize,
   interactive,
   onPointerEvent,
-  hint,
   height,
   minHeight,
   maxHeight,
   handleDisabled,
   onHeightChange,
-  onViewportWidth,
+  onViewportLayout,
 }: DashboardFullscreenModalProps) {
   const [body, setBody] = useState({ width: 0, height: 0 });
   useEffect(() => (visible ? onWebEscape(onClose) : undefined), [visible, onClose]);
   const onBodyLayout = (event: LayoutChangeEvent) => {
-    const { width, height } = event.nativeEvent.layout;
-    setBody({ width, height });
-    onViewportWidth(width);
+    const width = Math.round(event.nativeEvent.layout.width);
+    const height = Math.round(event.nativeEvent.layout.height);
+    setBody((previous) =>
+      previous.width === width && previous.height === height ? previous : { width, height },
+    );
+    onViewportLayout({ width, height });
   };
-  const measured = body.width > 0 && body.height > 0;
-  const reserve = VIEWPORT_HANDLE_PAD + 12 + (interactive ? 30 : 0);
-  const fitted = measured ? fitContain(frameSize, body.width, body.height - reserve) : undefined;
+  const availW = frameInterior(body.width);
+  const availH = frameInterior(body.height);
+  const measured = availW > 0 && availH > 0;
+  const fitted = measured ? fitContain(frameSize, availW, availH) : undefined;
   const imageStyle: ViewStyle = fitted
     ? { width: fitted.width, height: fitted.height, backgroundColor: theme.colors.surface1 }
     : previewStyle;
@@ -119,8 +118,7 @@ export function DashboardFullscreenModal({
       title: { color: theme.colors.foreground, fontSize: 17, fontWeight: "600" as const },
       muted: { color: theme.colors.foregroundMuted, fontSize: 13 },
       placeholder: {
-        width: "100%" as const,
-        aspectRatio: placeholderAspect,
+        flex: 1,
         backgroundColor: theme.colors.surface1,
         borderColor: theme.colors.border,
         borderWidth: 1,
@@ -130,7 +128,7 @@ export function DashboardFullscreenModal({
         padding: 16,
       },
     }),
-    [theme, placeholderAspect],
+    [theme],
   );
   // Below the Android status bar / safe inset, including edge-to-edge.
   const safeTop = (Platform.OS === "android" ? (StatusBar.currentHeight ?? 0) : 0) + pad;
@@ -158,49 +156,35 @@ export function DashboardFullscreenModal({
             onPress={onClose}
           />
         </View>
-        <ScrollView
-          style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
-          onLayout={onBodyLayout}
-        >
-          <View style={{ gap: 12 }}>
-            {imageSource ? (
-              <>
-                <ViewportFrame theme={theme}>
-                  <View
-                    style={{
-                      width: "100%",
-                      alignItems: "center",
-                      paddingBottom: VIEWPORT_HANDLE_PAD,
-                    }}
-                  >
-                    <PointerPreviewImage
-                      source={imageSource}
-                      style={imageStyle}
-                      accessibilityLabel="Live dashboard frame"
-                      interactive={interactive}
-                      onPointerEvent={onPointerEvent}
-                      testID="preview-image-fullscreen"
-                    />
-                    <ViewportHandle
-                      theme={theme}
-                      height={height}
-                      minHeight={minHeight}
-                      maxHeight={maxHeight}
-                      pointsPerPixel={pointsPerPixel}
-                      disabled={handleDisabled}
-                      onChange={onHeightChange}
-                    />
-                  </View>
-                </ViewportFrame>
-                {interactive ? <Text style={styles.muted}>{hint}</Text> : null}
-              </>
-            ) : (
-              <View style={styles.placeholder}>
-                <Text style={styles.muted}>No frame yet.</Text>
+        <View testID="viewport-body-fullscreen" style={{ flex: 1 }} onLayout={onBodyLayout}>
+          {imageSource ? (
+            <ViewportFrame theme={theme}>
+              <View style={{ width: "100%", alignItems: "center" }}>
+                <PointerPreviewImage
+                  source={imageSource}
+                  style={imageStyle}
+                  accessibilityLabel="Live dashboard frame"
+                  interactive={interactive}
+                  onPointerEvent={onPointerEvent}
+                  testID="preview-image-fullscreen"
+                />
+                <ViewportHandle
+                  theme={theme}
+                  height={height}
+                  minHeight={minHeight}
+                  maxHeight={maxHeight}
+                  pointsPerPixel={pointsPerPixel}
+                  disabled={handleDisabled}
+                  onChange={onHeightChange}
+                />
               </View>
-            )}
-          </View>
-        </ScrollView>
+            </ViewportFrame>
+          ) : (
+            <View style={styles.placeholder}>
+              <Text style={styles.muted}>No frame yet.</Text>
+            </View>
+          )}
+        </View>
       </View>
     </Modal>
   );

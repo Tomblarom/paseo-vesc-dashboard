@@ -4,8 +4,6 @@ import { PanResponder, Platform, View, type ViewStyle } from "react-native";
 import { VIEWPORT_HEIGHT_STEP } from "./viewport";
 
 export const VIEWPORT_HANDLE_HEIGHT = 44;
-/** Half the hitbox: image wrappers pad their bottom by this, handle at bottom:0. */
-export const VIEWPORT_HANDLE_PAD = VIEWPORT_HANDLE_HEIGHT / 2;
 
 export interface ViewportHandleProps {
   theme: PluginTheme;
@@ -87,7 +85,7 @@ export function ViewportHandle({
             width: 120,
             height: VIEWPORT_HANDLE_HEIGHT,
             alignItems: "center",
-            justifyContent: "center",
+            justifyContent: "flex-end",
             opacity: disabled ? 0.5 : 1,
           },
           Platform.OS === "web" ? ({ touchAction: "none" } as ViewStyle) : undefined,

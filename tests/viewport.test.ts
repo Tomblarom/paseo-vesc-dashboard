@@ -1,30 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  VIEWPORT_BASE,
   clampViewportHeight,
   clampViewportWidth,
-  defaultViewportHeight,
   fitContain,
   frameDimensions,
+  frameInterior,
   maxViewportHeight,
-  orientationForWindow,
 } from "../client/viewport";
-
-test("orientation is landscape only when strictly wider than tall", () => {
-  assert.equal(orientationForWindow(800, 600), "landscape");
-  assert.equal(orientationForWindow(600, 800), "portrait");
-  assert.equal(orientationForWindow(500, 500), "portrait");
-  assert.deepEqual(VIEWPORT_BASE.portrait, { width: 480, height: 800 });
-  assert.deepEqual(VIEWPORT_BASE.landscape, { width: 800, height: 480 });
-});
 
 test("measured widths clamp into the side bounds", () => {
   assert.equal(clampViewportWidth(500), 500);
   assert.equal(clampViewportWidth(100), 240);
   assert.equal(clampViewportWidth(2000), 1600);
   assert.equal(clampViewportWidth(499.6), 500);
-  assert.equal(clampViewportWidth(Number.NaN), 480);
+  assert.equal(clampViewportWidth(Number.NaN), 240);
+});
+
+test("frame interior removes the border on both sides", () => {
+  assert.equal(frameInterior(500), 498);
+  assert.equal(frameInterior(1), 0);
+  assert.equal(frameInterior(Number.NaN), 0);
 });
 
 test("heights respect side bounds and the pixel budget", () => {
@@ -36,13 +32,6 @@ test("heights respect side bounds and the pixel budget", () => {
   assert.equal(clampViewportHeight(2000, 480), 1600);
   assert.equal(clampViewportHeight(1000, 1600), 900);
   assert.equal(clampViewportHeight(Number.NaN, 480), 800);
-});
-
-test("default heights keep orientation proportions in bounds", () => {
-  assert.equal(defaultViewportHeight(480, "portrait"), 800);
-  assert.equal(defaultViewportHeight(800, "landscape"), 480);
-  assert.equal(defaultViewportHeight(2000, "landscape"), 900);
-  assert.equal(defaultViewportHeight(300, "portrait"), 500);
 });
 
 test("fitContain preserves aspect within the available area", () => {

@@ -11,31 +11,20 @@ export interface ViewportSize {
   height: number;
 }
 
-export type ViewportOrientation = "portrait" | "landscape";
-
-/** Base Qt viewport per orientation at scale 1. Portrait is the default. */
-export const VIEWPORT_BASE: Record<ViewportOrientation, ViewportSize> = {
-  portrait: { width: 480, height: 800 },
-  landscape: { width: 800, height: 480 },
-};
-
-/** Default width/height ratio per orientation, from the base sizes. */
-export const VIEWPORT_ASPECT: Record<ViewportOrientation, number> = {
-  portrait: VIEWPORT_BASE.portrait.width / VIEWPORT_BASE.portrait.height,
-  landscape: VIEWPORT_BASE.landscape.width / VIEWPORT_BASE.landscape.height,
-};
-
 export const VIEWPORT_HEIGHT_STEP = 40;
 export const VIEWPORT_RESIZE_INTERVAL_MS = 150;
+/** ViewportFrame border per side; interior dims keep auto-fit from overflowing. */
+export const VIEWPORT_FRAME_BORDER = 1;
 
-/** Landscape only when the window is strictly wider than tall. */
-export function orientationForWindow(width: number, height: number): ViewportOrientation {
-  return width > height ? "landscape" : "portrait";
+/** Interior pixels of a measured area inside the frame border. */
+export function frameInterior(pixels: number): number {
+  if (!Number.isFinite(pixels)) return 0;
+  return Math.max(0, Math.round(pixels) - 2 * VIEWPORT_FRAME_BORDER);
 }
 
 /** Clamp a measured panel width into the protocol side bounds. */
 export function clampViewportWidth(measured: number): number {
-  if (!Number.isFinite(measured)) return VIEWPORT_BASE.portrait.width;
+  if (!Number.isFinite(measured)) return PREVIEW_MIN_VIEWPORT;
   return Math.min(PREVIEW_MAX_VIEWPORT, Math.max(PREVIEW_MIN_VIEWPORT, Math.round(measured)));
 }
 
@@ -53,15 +42,6 @@ export function clampViewportHeight(height: number, width: number): number {
   const max = maxViewportHeight(width);
   if (!Number.isFinite(height)) return Math.max(PREVIEW_MIN_VIEWPORT, Math.min(max, 800));
   return Math.min(max, Math.max(PREVIEW_MIN_VIEWPORT, Math.round(height)));
-}
-
-/** Default height for a measured width: orientation proportions, in bounds. */
-export function defaultViewportHeight(
-  measuredWidth: number,
-  orientation: ViewportOrientation,
-): number {
-  const width = clampViewportWidth(measuredWidth);
-  return clampViewportHeight(Math.round(width / VIEWPORT_ASPECT[orientation]), width);
 }
 
 /**

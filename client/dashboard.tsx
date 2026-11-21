@@ -2,21 +2,41 @@ import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import { Image, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import {
-  PREVIEW_FRAME_HEIGHT,
   PREVIEW_FRAME_POLL_MS,
-  PREVIEW_FRAME_WIDTH,
-  PREVIEW_MAX_PORT,
-  PREVIEW_MIN_PORT,
   PREVIEW_STATUS_POLL_MS,
   previewFrame,
+  previewPointer,
+  previewResize,
   previewStart,
   previewStatus,
   previewStop,
+  type PreviewMode,
   type PreviewState,
 } from "../shared/preview";
+import { DashboardFullscreenModal } from "./fullscreen";
+import { PointerPreviewImage } from "./pointer-image";
+import { POINTER_HINT, usePreviewPointerSender, type PointerEventInput } from "./pointer";
+import { SCALE_SLIDER_HEIGHT, ScaleSlider } from "./scale-slider";
+import {
+  VIEWPORT_BASE,
+  VIEWPORT_RESIZE_DEBOUNCE_MS,
+  clampScale,
+  frameDimensions,
+  orientationForWindow,
+  retainedFrameDimensions,
+  scaleBounds,
+  scaledViewport,
+  type ViewportSize,
+} from "./viewport";
+import { ViewportFrame } from "./viewport-frame";
+
+// Paseo may remount this panel when switching between wide and compact views.
+// Keep the owner and scale per workspace within this app instance so the
+// remounted panel can continue polling and resizing its current preview.
+const panelSessions = new Map<string, { owner: string; scale: number }>();
 
 function newOwnerId(): string {
   let id = "";
@@ -28,6 +48,13 @@ function newOwnerId(): string {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : "Request failed.";
+}
+
+function modeLabel(mode: PreviewMode | undefined): string {
+  if (mode === "vesc") return "VESC";
+  if (mode === "simulate") return "simulator";
+  if (mode === "tcp") return "loopback TCP";
+  return "preview";
 }
 
 interface ActionButtonProps {
@@ -45,6 +72,7 @@ interface ActionButtonProps {
   };
   onPress: () => void;
   accessibilityLabel: string;
+  testID?: string;
 }
 
 function ActionButton({
@@ -56,6 +84,7 @@ function ActionButton({
   colors,
   onPress,
   accessibilityLabel,
+  testID,
 }: ActionButtonProps) {
   const off = disabled || pending;
   return (
@@ -63,6 +92,7 @@ function ActionButton({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ disabled: off, busy: pending }}
+      testID={testID}
       disabled={off}
       onPress={onPress}
       style={{
@@ -88,17 +118,42 @@ function ActionButton({
   );
 }
 
-export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
-  const [owner] = useState(newOwnerId);
-  const [portText, setPortText] = useState("");
-  const [trusted, setTrusted] = useState(false);
+export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorkspacePanelProps) {
+  const key = `${host.id}:${workspaceId}`;
+  const panel = useMemo(() => {
+    const existing = panelSessions.get(key);
+    if (existing) return existing;
+    const created = { owner: newOwnerId(), scale: 1 };
+    panelSessions.set(key, created);
+    return created;
+  }, [key]);
+  const { owner } = panel;
   const [notice, setNotice] = useState<string | undefined>(undefined);
+  const [fullscreen, setFullscreen] = useState(false);
+  const closeFullscreen = useCallback(() => setFullscreen(false), []);
+  const [scale, setScale] = useState(panel.scale);
+  const changeScale = (value: number) => {
+    panel.scale = value;
+    setScale(value);
+  };
 
   const callStart = useRpc(previewStart);
   const callStop = useRpc(previewStop);
   const callStatus = useRpc(previewStatus);
   const callFrame = useRpc(previewFrame);
+  const callPointer = useRpc(previewPointer);
+  const callResize = useRpc(previewResize);
   const queryClient = useQueryClient();
+
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const orientation = orientationForWindow(windowWidth, windowHeight);
+  const base = VIEWPORT_BASE[orientation];
+  const bounds = useMemo(() => scaleBounds(base), [base.width, base.height]);
+  const clampedScale = clampScale(scale, bounds);
+  const desired = useMemo(
+    () => scaledViewport(base, clampedScale),
+    [base.width, base.height, clampedScale],
+  );
 
   const styles = useMemo(
     () => ({
@@ -119,20 +174,13 @@ export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
       body: { color: theme.colors.foreground, fontSize: 14 },
       muted: { color: theme.colors.foregroundMuted, fontSize: 13 },
       errorText: { color: theme.colors.statusDanger, fontSize: 14 },
-      sectionTitle: {
-        color: theme.colors.foreground,
-        fontSize: 15,
-        fontWeight: "600" as const,
-      },
       preview: {
         width: "100%" as const,
-        aspectRatio: PREVIEW_FRAME_WIDTH / PREVIEW_FRAME_HEIGHT,
         backgroundColor: theme.colors.surface1,
         borderRadius: 8,
       },
       previewPlaceholder: {
         width: "100%" as const,
-        aspectRatio: PREVIEW_FRAME_WIDTH / PREVIEW_FRAME_HEIGHT,
         backgroundColor: theme.colors.surface1,
         borderColor: theme.colors.border,
         borderWidth: 1,
@@ -141,30 +189,23 @@ export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
         justifyContent: "center" as const,
         padding: 16,
       },
-      input: {
-        color: theme.colors.foreground,
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 8,
-        paddingVertical: 10,
-        paddingHorizontal: 12,
-        fontSize: 15,
-      },
-      checkbox: {
-        width: 22,
-        height: 22,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-      },
-      checkboxTick: { color: theme.colors.foreground, fontSize: 14, fontWeight: "700" as const },
       buttons: {
         flexDirection: layout.compact ? ("column" as const) : ("row" as const),
         gap: 8,
+      },
+      fullscreenFab: {
+        position: "absolute" as const,
+        right: 12,
+        bottom: SCALE_SLIDER_HEIGHT + 12,
+        paddingVertical: 8,
+        paddingHorizontal: 12,
+        borderRadius: 16,
+        backgroundColor: theme.colors.accent,
+      },
+      fullscreenFabText: {
+        color: theme.colors.accentForeground,
+        fontWeight: "600" as const,
+        fontSize: 13,
       },
     }),
     [theme, layout.compact],
@@ -200,7 +241,7 @@ export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
       const previous = queryClient.getQueryData<RpcOutput<typeof previewFrame>>(frameKey);
       const next = await callFrame({ owner, afterSeq: previous?.seq });
       if (next.state === "running" && next.seq === previous?.seq && !next.fresh) {
-        return { ...next, jpeg: previous.jpeg };
+        return { ...next, jpeg: previous.jpeg, ...retainedFrameDimensions(previous) };
       }
       return next;
     },
@@ -215,28 +256,35 @@ export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
     () => (jpeg ? { uri: `data:image/jpeg;base64,${jpeg}` } : undefined),
     [jpeg],
   );
+  const frameDims = frameDimensions(frame);
+  const previewStyle = useMemo(
+    () => ({ ...styles.preview, aspectRatio: frameDims.width / frameDims.height }),
+    [styles.preview, frameDims.width, frameDims.height],
+  );
+  const placeholderStyle = useMemo(
+    () => ({ ...styles.previewPlaceholder, aspectRatio: desired.width / desired.height }),
+    [styles.previewPlaceholder, desired.width, desired.height],
+  );
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["vesc-dashboard"] });
   };
 
+  const startShared = {
+    onMutate: () => setNotice(undefined),
+    onSuccess: (data: RpcOutput<typeof previewStart>) => {
+      if (!data.ok) setNotice(data.message);
+    },
+    onError: (error: Error) => setNotice(errorText(error)),
+    onSettled: refresh,
+  };
+  const connectVesc = useMutation({
+    mutationFn: () => callStart({ mode: "vesc", owner }),
+    ...startShared,
+  });
   const startSimulator = useMutation({
     mutationFn: () => callStart({ mode: "simulate", owner }),
-    onMutate: () => setNotice(undefined),
-    onSuccess: (data) => {
-      if (!data.ok) setNotice(data.message);
-    },
-    onError: (error) => setNotice(errorText(error)),
-    onSettled: refresh,
-  });
-  const startTcp = useMutation({
-    mutationFn: (port: number) => callStart({ mode: "tcp", port, confirmTcp: true, owner }),
-    onMutate: () => setNotice(undefined),
-    onSuccess: (data) => {
-      if (!data.ok) setNotice(data.message);
-    },
-    onError: (error) => setNotice(errorText(error)),
-    onSettled: refresh,
+    ...startShared,
   });
   const stopPreview = useMutation({
     mutationFn: () => callStop({ owner }),
@@ -247,20 +295,71 @@ export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
     onError: (error) => setNotice(errorText(error)),
     onSettled: refresh,
   });
-
-  const trimmedPort = portText.trim();
-  const parsedPort = /^\d+$/.test(trimmedPort) ? Number(trimmedPort) : undefined;
-  const portValid =
-    parsedPort !== undefined && parsedPort >= PREVIEW_MIN_PORT && parsedPort <= PREVIEW_MAX_PORT;
+  const resizeViewport = useMutation({
+    mutationFn: (input: { size: ViewportSize; startedAt: string }) =>
+      callResize({
+        owner,
+        startedAt: input.startedAt,
+        width: input.size.width,
+        height: input.size.height,
+      }),
+    onMutate: () => setNotice(undefined),
+    onSuccess: (data) => {
+      if (!data.accepted) {
+        setNotice("Resize refused: the preview run changed.");
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["vesc-dashboard", "frame"] });
+      }
+    },
+    onError: (error) => setNotice(errorText(error)),
+  });
 
   const active = remoteState === "starting" || remoteState === "running";
   const errored = remoteState === "error";
   const ownerOfRecord = statusQuery.data?.owner;
-  const ownedByOther = active && ownerOfRecord !== undefined && ownerOfRecord !== owner;
+  const ownedByOther = active && ownerOfRecord !== owner;
   const mode = statusQuery.data?.mode;
-  const port = statusQuery.data?.port;
   const remoteError =
     frame?.error ?? statusQuery.data?.error ?? (statusQuery.isError ? "Status request failed." : undefined);
+  const runStartedAt = statusQuery.data?.startedAt;
+  const interactive =
+    remoteState === "running" &&
+    imageSource !== undefined &&
+    ownerOfRecord === owner &&
+    runStartedAt !== undefined;
+  const pointerSender = usePreviewPointerSender({
+    enabled: interactive,
+    owner,
+    startedAt: runStartedAt,
+    call: callPointer,
+  });
+
+  // Drive the actual Qt viewport from window orientation and scale. Resize
+  // calls coalesce through debounce plus skip-unchanged per run, so window
+  // drags and slider sweeps send one trailing resize.
+  const resizeRef = useRef(resizeViewport.mutate);
+  resizeRef.current = resizeViewport.mutate;
+  const lastResizeRef = useRef<{ run: string; width: number; height: number } | undefined>(
+    undefined,
+  );
+  useEffect(() => {
+    if (!interactive || runStartedAt === undefined) return;
+    const last = lastResizeRef.current;
+    if (
+      last?.run === runStartedAt &&
+      last.width === desired.width &&
+      last.height === desired.height
+    ) {
+      return;
+    }
+    const run = runStartedAt;
+    const size = desired;
+    const timer = setTimeout(() => {
+      lastResizeRef.current = { run, width: size.width, height: size.height };
+      resizeRef.current({ size, startedAt: run });
+    }, VIEWPORT_RESIZE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [interactive, runStartedAt, desired.width, desired.height]);
 
   const dotColor =
     remoteState === "running"
@@ -273,9 +372,9 @@ export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
 
   const statusLine =
     remoteState === "running"
-      ? `Live — ${mode === "tcp" ? `loopback TCP port ${port ?? "?"}` : "simulator"}${ownedByOther ? " (another session)" : ""}`
+      ? `Live — ${modeLabel(mode)}${ownedByOther ? " (another session)" : ""}`
       : remoteState === "starting"
-        ? `Starting ${mode === "tcp" ? `loopback TCP port ${port ?? "?"}` : "simulator"}…`
+        ? `Starting ${modeLabel(mode)}…`
         : remoteState === "error"
           ? (remoteError ?? "Renderer error.")
           : "Idle — no preview running.";
@@ -284,49 +383,48 @@ export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
     ? "Preview unavailable."
     : active
       ? "Waiting for the first frame…"
-      : "Start the simulator or a loopback TCP preview.";
+      : "Connect a VESC or start the simulator.";
 
-  const busy = startSimulator.isPending || startTcp.isPending || stopPreview.isPending;
+  const busy = connectVesc.isPending || startSimulator.isPending || stopPreview.isPending;
+
+  const handlePointerEvent = (event: PointerEventInput) => {
+    if (!interactive) return;
+    pointerSender.push(event);
+  };
 
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      <View style={styles.content}>
-        <View style={styles.card}>
-          <View style={styles.row}>
-            <View
-              accessibilityLabel={`Status: ${remoteState}`}
-              style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: dotColor }}
-            />
-            <Text style={errored ? styles.errorText : styles.body}>{statusLine}</Text>
-          </View>
-          {ownedByOther ? (
-            <Text style={styles.muted}>
-              Owned by another session. Stop is disabled until it releases the preview.
-            </Text>
-          ) : null}
-          {notice && !errored ? <Text style={styles.errorText}>{notice}</Text> : null}
-        </View>
-
-        <View style={{ gap: 8 }}>
-          {imageSource ? (
-            <Image
-              source={imageSource}
-              style={styles.preview}
-              resizeMode="contain"
-              accessibilityLabel="Live dashboard frame"
-            />
-          ) : (
-            <View style={styles.previewPlaceholder}>
-              <Text style={errored ? styles.errorText : styles.muted}>{placeholderLine}</Text>
+    <>
+      <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+        <View style={styles.content}>
+          <View style={styles.card}>
+            <View style={styles.row}>
+              <View
+                accessibilityLabel={`Status: ${remoteState}`}
+                style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: dotColor }}
+              />
+              <Text style={errored ? styles.errorText : styles.body}>{statusLine}</Text>
             </View>
-          )}
-        </View>
+            {ownedByOther ? (
+              <Text style={styles.muted}>
+                Owned by another session. Stop is disabled until it releases the preview.
+              </Text>
+            ) : null}
+            {notice && !errored ? <Text style={styles.errorText}>{notice}</Text> : null}
+          </View>
 
-        <View style={{ gap: 8 }}>
-          <Text style={styles.sectionTitle}>Preview</Text>
           <View style={styles.buttons}>
             <ActionButton
-              title="Start simulator"
+              title="Connect VESC"
+              pendingTitle="Connecting…"
+              pending={connectVesc.isPending}
+              disabled={busy || active}
+              primary
+              colors={buttonColors}
+              onPress={() => connectVesc.mutate()}
+              accessibilityLabel="Connect VESC preview"
+            />
+            <ActionButton
+              title="Simulator"
               pendingTitle="Starting…"
               pending={startSimulator.isPending}
               disabled={busy || active}
@@ -335,66 +433,78 @@ export function DashboardPanel({ theme, layout }: PluginWorkspacePanelProps) {
               onPress={() => startSimulator.mutate()}
               accessibilityLabel="Start simulator preview"
             />
-            <ActionButton
-              title="Stop"
-              pendingTitle="Stopping…"
-              pending={stopPreview.isPending}
-              disabled={busy || ownedByOther || (!active && !errored)}
-              colors={buttonColors}
-              onPress={() => stopPreview.mutate()}
-              accessibilityLabel="Stop preview"
-            />
+            {active || errored ? (
+              <ActionButton
+                title="Stop"
+                pendingTitle="Stopping…"
+                pending={stopPreview.isPending}
+                disabled={busy || ownedByOther}
+                colors={buttonColors}
+                onPress={() => stopPreview.mutate()}
+                accessibilityLabel="Stop preview"
+              />
+            ) : null}
           </View>
-        </View>
 
-        <View style={{ gap: 8 }}>
-          <Text style={styles.sectionTitle}>Loopback TCP</Text>
-          <Text style={styles.muted}>
-            Enter the VESC bridge port on the Paseo host.
-          </Text>
-          <TextInput
-            value={portText}
-            onChangeText={setPortText}
-            keyboardType="number-pad"
-            maxLength={5}
-            placeholder="e.g. 5555"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            accessibilityLabel="Loopback TCP port"
-            style={styles.input}
-          />
-          {trimmedPort !== "" && !portValid ? (
-            <Text style={styles.errorText}>
-              Enter a numeric port from {PREVIEW_MIN_PORT} to {PREVIEW_MAX_PORT}.
-            </Text>
-          ) : null}
-          <Pressable
-            accessibilityRole="checkbox"
-            accessibilityState={{ checked: trusted }}
-            accessibilityLabel="Trust this dashboard loopback connection"
-            onPress={() => setTrusted((value) => !value)}
-            style={styles.row}
-          >
-            <View style={styles.checkbox}>
-              {trusted ? <Text style={styles.checkboxTick}>✓</Text> : null}
-            </View>
-            <Text style={[styles.body, { flex: 1 }]}>
-              I trust this dashboard and allow the loopback TCP connection.
-            </Text>
-          </Pressable>
-          <ActionButton
-            title="Start loopback TCP"
-            pendingTitle="Starting…"
-            pending={startTcp.isPending}
-            disabled={busy || active || !portValid || !trusted}
-            primary
-            colors={buttonColors}
-            onPress={() => {
-              if (parsedPort !== undefined) startTcp.mutate(parsedPort);
-            }}
-            accessibilityLabel="Start loopback TCP preview"
-          />
+          <View style={{ gap: 8 }}>
+            {imageSource ? (
+              <>
+                <ViewportFrame theme={theme}>
+                  <PointerPreviewImage
+                    source={imageSource}
+                    style={previewStyle}
+                    accessibilityLabel="Live dashboard frame"
+                    interactive={interactive}
+                    onPointerEvent={handlePointerEvent}
+                    testID="preview-image"
+                  />
+                  <ScaleSlider
+                    theme={theme}
+                    value={clampedScale}
+                    min={bounds.min}
+                    max={bounds.max}
+                    disabled={!interactive}
+                    onChange={changeScale}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Open full screen preview"
+                    testID="fullscreen-open"
+                    onPress={() => setFullscreen(true)}
+                    style={styles.fullscreenFab}
+                  >
+                    <Text style={styles.fullscreenFabText}>Full</Text>
+                  </Pressable>
+                </ViewportFrame>
+                {interactive ? <Text style={styles.muted}>{POINTER_HINT}</Text> : null}
+              </>
+            ) : (
+              <View style={placeholderStyle}>
+                <Text style={errored ? styles.errorText : styles.muted}>{placeholderLine}</Text>
+              </View>
+            )}
+          </View>
+
         </View>
-      </View>
-    </ScrollView>
+      </ScrollView>
+      <DashboardFullscreenModal
+        visible={fullscreen}
+        onClose={closeFullscreen}
+        theme={theme}
+        compact={layout.compact}
+        imageSource={imageSource}
+        previewStyle={previewStyle}
+        placeholderAspect={desired.width / desired.height}
+        frameSize={frameDims}
+        interactive={interactive}
+        onPointerEvent={handlePointerEvent}
+        hint={POINTER_HINT}
+        scale={clampedScale}
+        scaleMin={bounds.min}
+        scaleMax={bounds.max}
+        sliderDisabled={!interactive}
+        onScaleChange={changeScale}
+      />
+    </>
   );
 }

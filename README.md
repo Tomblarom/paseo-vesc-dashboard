@@ -1,32 +1,33 @@
 # VESC Dashboard for Paseo
 
-Open **Open VESC dashboard** in the workspace Command Center. **Start simulator**
-shows changing speed, voltage and motor temperature from a built-in QML dashboard.
-**Stop** ends the preview and releases its connection.
+Open **Open VESC dashboard** in the workspace Command Center. Select **Connect
+VESC** for the controller attached to the Paseo host or **Simulator** for the QML
+from the configured `ebike_pkg` checkout with synthetic telemetry. **Stop** ends
+the preview and releases its connection.
 
 ## Load a controller dashboard
 
 The renderer downloads App QML, or Hardware QML when App QML is absent, from a
-direct VESC target. It displays the resulting Qt view as live images. The viewer
-does not forward input. The native transport permits identity, discovery, QML and
-telemetry requests. It also permits the known read requests of the VESC E-Bike UI.
+direct VESC target and loads it into Qt on the Paseo host. Tap, click or drag
+inside the live image to operate the loaded QML. The floating **Full** button
+opens the same session full screen. Close it with **Close**, Android Back or Web
+Escape. The preview starts in portrait and follows the Paseo window orientation.
+The slider at the bottom scales the actual Qt viewport in both views.
 
-- For USB connected to the browser's computer, open **USB serial** in Paseo,
-  connect to the VESC, and copy the temporary loopback TCP port. Keep the browser
-  connection open and release any other host tool using the bridge.
-- For USB connected to the Linux host, use an existing loopback bridge. With
-  `socat`, first check the device path and stop any other serial client. For a VESC
-  at `/dev/ttyACM0`, the following bridge stays in the foreground for the preview.
+The native transport permits identity, discovery, QML and telemetry requests.
+It also permits the known read requests of the VESC E-Bike UI.
 
-  ```bash
-  clear
-  socat TCP4-LISTEN:5555,bind=127.0.0.1,reuseaddr OPEN:/dev/ttyACM0,rawer,echo=0,b115200
-  ```
+Connect the controller via USB to the Paseo host. Each **Connect VESC** creates
+a temporary serial bridge on that host. The VESC must expose QML on the connected
+target.
+One preview runs per host. The panel that started it controls input, viewport
+size and stop. The host stops it after 30 seconds without polling from that panel.
 
-In the panel, enter the bridge port, confirm that you trust the dashboard, then
-select **Start loopback TCP**. The VESC must expose QML on the connected target.
-One preview runs per host. The owner can stop it immediately, and the host stops
-it after 30 seconds without polling from that panel.
+## Simulate the current branch
+
+The simulator looks for `ebike.qml` and then `ebike_dashboard.qml` at the root of
+the configured checkout. Stop and start again after switching branches or editing
+QML. Without a configured checkout, the simulator uses the built-in dashboard.
 
 ## Build and install
 
@@ -35,7 +36,7 @@ Bubblewrap and unprivileged user namespaces. The native build uses Qt 5.15, qmak
 the Qt GUI private headers, a C++ compiler, and zlib. For Debian 13 the packages are
 `build-essential`, `git`, `qtbase5-dev`, `qtbase5-private-dev`,
 `qtdeclarative5-dev`, `qtquickcontrols2-5-dev`, `qttools5-dev-tools`,
-`zlib1g-dev`, `bubblewrap`, `qml-module-qtquick2`,
+`zlib1g-dev`, `bubblewrap`, `socat`, `qml-module-qtquick2`,
 `qml-module-qtquick-controls2`, `qml-module-qtquick-layouts`,
 `qml-module-qtquick-window2`, `qml-module-qt-labs-settings` and `libqt5svg5`.
 A device dashboard may require additional Qt QML modules.
@@ -51,10 +52,11 @@ npm test
 paseo plugin install "$PWD"
 ```
 
-In Paseo's host settings, open **VESC Dashboard** and save the absolute
-checkout path as **Renderer checkout**. After source changes, rebuild as needed
-and run `paseo plugin reload vesc-dashboard`. The native build keeps its pinned
-sources and build products in `.local/`.
+In Paseo's host settings, open **VESC Dashboard** and set **Renderer checkout** to
+this plugin's absolute path. Enter the controller's serial path as **VESC device**
+and the absolute path to `ebike_pkg` as **Simulation checkout**. After source
+changes, rebuild as needed and run `paseo plugin reload vesc-dashboard`. The native
+build keeps its pinned sources and build products in `.local/`.
 
 The [VESC QML Host](https://github.com/Tomblarom/vesc_qml_host) and
 [VESC Tool](https://github.com/vedderb/vesc_tool) provide the Qt and VESC protocol

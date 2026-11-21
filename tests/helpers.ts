@@ -1,6 +1,6 @@
 import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export interface HelloPayload {
   tag: string;
@@ -28,15 +28,26 @@ export function decodeJpeg<T>(jpeg: string): T {
 }
 
 export async function waitFor(
-  cond: () => boolean,
+  cond: () => boolean | Promise<boolean>,
   timeoutMs: number,
   label: string,
 ): Promise<void> {
   const start = Date.now();
-  while (!cond()) {
+  while (!(await cond())) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${label}`);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+export interface FakeSocatRecord {
+  argv: string[];
+  port?: number;
+  pid?: number;
+}
+
+export async function readFakeSocat(fixturePath: string): Promise<FakeSocatRecord> {
+  const raw = await readFile(join(dirname(fixturePath), "record.json"), "utf8");
+  return JSON.parse(raw) as FakeSocatRecord;
 }
 
 export function pidAlive(pid: number): boolean {
@@ -46,4 +57,45 @@ export function pidAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+export async function echoRoundtrip(port: number, payload: string): Promise<string> {
+  const { connect } = await import("node:net");
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: "127.0.0.1", port });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("echo roundtrip timed out"));
+    }, 5000);
+    timer.unref();
+    let received = "";
+    socket.on("connect", () => socket.write(payload));
+    socket.on("data", (chunk: Buffer) => {
+      received += chunk.toString("utf8");
+      if (received.length >= payload.length) {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve(received);
+      }
+    });
+    socket.on("error", (error: Error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+export async function portOpen(port: number): Promise<boolean> {
+  const { connect } = await import("node:net");
+  return new Promise((resolve) => {
+    const socket = connect({ host: "127.0.0.1", port });
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
 }

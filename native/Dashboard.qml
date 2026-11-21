@@ -12,6 +12,7 @@ Rectangle {
     property real speed: 0
     property real voltage: 0
     property real temperature: 0
+    readonly property real metricFontSize: Math.min(96, width * 0.12, height * 0.15)
 
     Connections {
         target: dashboard.commands
@@ -32,21 +33,47 @@ Rectangle {
 
     Column {
         anchors.centerIn: parent
-        spacing: 16
+        spacing: Math.max(4, Math.min(14, parent.height * 0.022))
         width: parent.width * 0.75
 
-        Text { text: "VESC SIMULATOR"; color: "#9bb3cb"; font.pixelSize: 20 }
         Text {
-            text: dashboard.speed.toFixed(1) + " km/h"
-            color: "#f1f6ff"
-            font.pixelSize: 96
-            font.bold: true
+            text: "VESC SIMULATOR"
+            color: "#9bb3cb"
+            font.pixelSize: Math.min(20, dashboard.width * 0.06)
         }
-        ProgressBar { width: parent.width; from: 0; to: 45; value: dashboard.speed }
+        SwipeView {
+            id: metrics
+            width: parent.width
+            height: dashboard.metricFontSize * 1.2
+            clip: true
+
+            Item {
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: dashboard.speed.toFixed(1) + " km/h"
+                    color: "#f1f6ff"
+                    font.pixelSize: dashboard.metricFontSize
+                    font.bold: true
+                }
+            }
+            Item {
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: dashboard.temperature.toFixed(1) + " °C"
+                    color: "#f1f6ff"
+                    font.pixelSize: dashboard.metricFontSize
+                    font.bold: true
+                }
+            }
+        }
         Text {
             text: dashboard.voltage.toFixed(1) + " V    •    " + dashboard.temperature.toFixed(1) + " °C"
             color: "#7de9d1"
-            font.pixelSize: 30
+            font.pixelSize: Math.min(30, dashboard.width * 0.06, dashboard.height * 0.07)
+        }
+        Button {
+            text: metrics.currentIndex === 0 ? "Show temperature" : "Show speed"
+            onClicked: metrics.setCurrentIndex(1 - metrics.currentIndex)
         }
     }
 }

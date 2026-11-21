@@ -7,6 +7,7 @@ import {
   previewStatus,
   previewStop,
 } from "../shared/preview";
+import { rendererSettings } from "../shared/settings";
 
 test("preview.start accepts simulator input", () => {
   assert.deepEqual(previewStart.input.parse({ mode: "simulate", owner: "panel-1" }), {
@@ -45,6 +46,50 @@ test("preview.start rejects TCP without confirmation or with bad ports", () => {
   assert.throws(() => previewStart.input.parse({ mode: "simulate" }));
   assert.throws(() => previewStart.input.parse({ mode: "simulate", owner: "" }));
   assert.throws(() => previewStart.input.parse({ mode: "serial", owner: "o" }));
+});
+
+test("preview.start accepts VESC input without port or device", () => {
+  assert.deepEqual(previewStart.input.parse({ mode: "vesc", owner: "panel-1" }), {
+    mode: "vesc",
+    owner: "panel-1",
+  });
+  assert.throws(() => previewStart.input.parse({ mode: "vesc" }));
+  assert.deepEqual(
+    previewStart.output.parse({
+      ok: true,
+      state: "starting",
+      mode: "vesc",
+      owner: "panel-1",
+      startedAt: "2026-11-21T00:00:00.000Z",
+      leaseUntil: "2026-11-21T00:00:30.000Z",
+    }),
+    {
+      ok: true,
+      state: "starting",
+      mode: "vesc",
+      owner: "panel-1",
+      startedAt: "2026-11-21T00:00:00.000Z",
+      leaseUntil: "2026-11-21T00:00:30.000Z",
+    },
+  );
+  assert.deepEqual(
+    previewStatus.output.parse({ state: "running", mode: "vesc", seq: 3 }),
+    { state: "running", mode: "vesc", seq: 3 },
+  );
+});
+
+test("renderer settings default and migrate transport fields", () => {
+  assert.deepEqual(rendererSettings.schema.parse({ checkout: "/x" }), {
+    checkout: "/x",
+    vescDevice: "",
+    simulationCheckout: "",
+  });
+  assert.throws(() => rendererSettings.schema.parse({ checkout: "relative" }));
+  assert.deepEqual(rendererSettings.migrate?.({ checkout: "/x" }, 1), {
+    checkout: "/x",
+    vescDevice: "",
+    simulationCheckout: "",
+  });
 });
 
 test("preview.frame output bounds the JPEG size", () => {

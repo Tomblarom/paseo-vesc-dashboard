@@ -2,37 +2,51 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 // Bounds shared by the panel (polling, validation) and the daemon (ingest, lease).
-// The plugin opens no network listener itself; in TCP mode the renderer child owns
-// the loopback connection and the plugin only passes the port number through.
+// The plugin process itself opens no network listener. Loopback TCP always
+// belongs to a supervised child: the renderer dials it, and in VESC mode a
+// managed socat bridge child accepts that single dial and forwards it to the
+// host-configured character device. The panel never supplies ports or devices.
 export const PREVIEW_MAX_FRAME_BASE64 = 512 * 1024; // 512 KiB of base64 text
 export const PREVIEW_FRAME_WIDTH = 800;
 export const PREVIEW_FRAME_HEIGHT = 480;
-export const PREVIEW_FRAME_POLL_MS = 750;
+export const PREVIEW_FRAME_POLL_MS = 150;
 export const PREVIEW_STATUS_POLL_MS = 3000;
+export const PREVIEW_MIN_VIEWPORT = 240;
+export const PREVIEW_MAX_VIEWPORT = 1600;
+export const PREVIEW_MAX_VIEWPORT_PIXELS = 1_440_000;
 export const PREVIEW_MIN_PORT = 1024;
 export const PREVIEW_MAX_PORT = 65535;
 export const PREVIEW_MAX_OWNER = 64;
 export const PREVIEW_MAX_MESSAGE = 500;
 
-export const previewModeSchema = z.enum(["simulate", "tcp"]);
+export const previewModeSchema = z.enum(["simulate", "tcp", "vesc"]);
 export const previewStateSchema = z.enum(["idle", "starting", "running", "error"]);
 
 const portSchema = z.number().int().min(PREVIEW_MIN_PORT).max(PREVIEW_MAX_PORT);
 const ownerSchema = z.string().min(1).max(PREVIEW_MAX_OWNER);
 const messageSchema = z.string().min(1).max(PREVIEW_MAX_MESSAGE);
 const jpegSchema = z.string().min(1).max(PREVIEW_MAX_FRAME_BASE64);
+const viewportSide = z.number().int().min(PREVIEW_MIN_VIEWPORT).max(PREVIEW_MAX_VIEWPORT);
+const coordinate = z.number().min(0).max(1);
+const pointerEvent = z.object({
+  phase: z.enum(["press", "move", "release", "cancel"]),
+  x: coordinate,
+  y: coordinate,
+});
 
 export type PreviewMode = z.infer<typeof previewModeSchema>;
 export type PreviewState = z.infer<typeof previewStateSchema>;
 
 // Only one preview runs at a time. The starter passes a client-generated owner id;
 // stop/takeover requires a matching owner or an expired lease (see server/preview.ts).
-// TCP mode additionally requires an explicit trusted-dashboard confirmation so a
-// loopback port can never be opened by accident.
+// VESC mode takes no port or device from the caller: the server uses the
+// host-configured character device and a supervised loopback bridge. The TCP
+// variant stays for backwards compatibility; the panel no longer offers it.
 export const previewStart = defineRpc({
   name: "vesc.preview.start",
   input: z.discriminatedUnion("mode", [
     z.object({ mode: z.literal("simulate"), owner: ownerSchema }),
+    z.object({ mode: z.literal("vesc"), owner: ownerSchema }),
     z.object({
       mode: z.literal("tcp"),
       port: portSchema,
@@ -98,7 +112,30 @@ export const previewFrame = defineRpc({
     state: previewStateSchema,
     seq: z.number().int().min(0),
     jpeg: jpegSchema.optional(),
+    width: viewportSide.optional(),
+    height: viewportSide.optional(),
     fresh: z.boolean(),
     error: messageSchema.optional(),
   }),
+});
+
+export const previewPointer = defineRpc({
+  name: "vesc.preview.pointer",
+  input: z.object({
+    owner: ownerSchema,
+    startedAt: z.string().min(1).max(40),
+    events: z.array(pointerEvent).min(1).max(12),
+  }),
+  output: z.object({ accepted: z.boolean() }),
+});
+
+export const previewResize = defineRpc({
+  name: "vesc.preview.resize",
+  input: z.object({
+    owner: ownerSchema,
+    startedAt: z.string().min(1).max(40),
+    width: viewportSide,
+    height: viewportSide,
+  }).refine(({ width, height }) => width * height <= PREVIEW_MAX_VIEWPORT_PIXELS),
+  output: z.object({ accepted: z.boolean() }),
 });

@@ -48,6 +48,7 @@ const narrowerAllowlist = `command == COMM_GET_VALUES || command == COMM_GET_VAL
             QByteArray("(bike-service-status)") + '\\0',
             QByteArray("(bike-settings-send 'service)") + '\\0',
             QByteArray("(bike-settings-send 'controller)") + '\\0',
+            QByteArray("(bike-settings-send 'bike)") + '\\0',
         };
         const bool previewRead = allowed || (command == COMM_CUSTOM_APP_DATA && appReads.contains(appRead));`;
 const previewController = replacePinned(controller, allowlist, narrowerAllowlist);

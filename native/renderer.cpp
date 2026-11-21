@@ -6,29 +6,170 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QCommandLineParser>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMouseEvent>
 #include <QQuickItemGrabResult>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSocketNotifier>
 #include <QTimer>
 #include <unistd.h>
 #include <utility>
 
 namespace {
-const QSize FrameSize(800, 480);
+const QSize FrameSize(480, 800);
+constexpr int ControlDescriptor = 3;
+constexpr int MaxControlLine = 4096;
+constexpr int MinViewport = 240;
+constexpr int MaxViewport = 1600;
+constexpr int MaxViewportPixels = 1440000;
 
 void sendEvent(QFile &output, const QJsonObject &event) {
     output.write(QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n');
     output.flush();
 }
 
-bool startFixture(SimulatedAdapter &simulator) {
+QByteArray encodeFrame(const QImage &image) {
+    for (const auto quality : {78, 55, 35}) {
+        QByteArray jpeg;
+        QBuffer bytes(&jpeg);
+        if (bytes.open(QIODevice::WriteOnly) && image.save(&bytes, "JPEG", quality)
+                && jpeg.size() <= 384 * 1024) return jpeg;
+    }
+    return {};
+}
+
+class PreviewControls {
+public:
+    PreviewControls(QQuickWindow &window, const HostController &host)
+        : window(window), host(host), reader(ControlDescriptor, QSocketNotifier::Read) {
+        clock.start();
+        QObject::connect(&reader, &QSocketNotifier::activated, &reader, [this] { readControls(); });
+    }
+
+private:
+    void readControls() {
+        char chunk[2048];
+        const auto size = ::read(ControlDescriptor, chunk, sizeof(chunk));
+        if (size <= 0) {
+            reader.setEnabled(false);
+            cancelPointer();
+            return;
+        }
+        pending.append(chunk, size);
+        int newline;
+        while ((newline = pending.indexOf('\n')) >= 0) {
+            if (newline <= MaxControlLine)
+                apply(QJsonDocument::fromJson(pending.left(newline)).object());
+            pending.remove(0, newline + 1);
+        }
+        if (pending.size() > MaxControlLine) {
+            reader.setEnabled(false);
+            cancelPointer();
+        }
+    }
+
+    void apply(const QJsonObject &message) {
+        if (host.stage() != "ready") return;
+        const auto type = message.value("type").toString();
+        if (type == "resize") {
+            const auto width = message.value("width").toInt();
+            const auto height = message.value("height").toInt();
+            if (width < MinViewport || width > MaxViewport || height < MinViewport || height > MaxViewport ||
+                width * height > MaxViewportPixels || window.size() == QSize(width, height)) return;
+            cancelPointer();
+            window.resize(width, height);
+        } else if (type == "pointer") {
+            const auto events = message.value("events").toArray();
+            if (events.size() > 12) return;
+            for (const auto &value : events) pointer(value.toObject());
+        }
+    }
+
+    void pointer(const QJsonObject &event) {
+        const auto x = event.value("x").toDouble(-1);
+        const auto y = event.value("y").toDouble(-1);
+        if (x < 0 || x > 1 || y < 0 || y > 1) return;
+        const QPointF position(x * (window.width() - 1), y * (window.height() - 1));
+        const auto phase = event.value("phase").toString();
+        if (phase == "press") {
+            cancelPointer();
+            pressed = true;
+            sendMouse(QEvent::MouseButtonPress, position, Qt::LeftButton);
+        } else if (pressed && phase == "move") {
+            sendMouse(QEvent::MouseMove, position, Qt::NoButton);
+        } else if (pressed && phase == "release") {
+            pressed = false;
+            sendMouse(QEvent::MouseButtonRelease, position, Qt::LeftButton);
+        } else if (phase == "cancel") {
+            cancelPointer();
+        }
+    }
+
+    void cancelPointer() {
+        if (!pressed) return;
+        if (auto *grabber = window.mouseGrabberItem()) grabber->ungrabMouse();
+        pressed = false;
+        sendMouse(QEvent::MouseButtonRelease, QPointF(-1, -1), Qt::LeftButton);
+    }
+
+    void sendMouse(QEvent::Type type, const QPointF &position, Qt::MouseButton button) {
+        QMouseEvent event(type, position, position, position, button,
+                          pressed ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+        event.setTimestamp(clock.elapsed());
+        QCoreApplication::sendEvent(&window, &event);
+    }
+
+    QQuickWindow &window;
+    const HostController &host;
+    QSocketNotifier reader;
+    QElapsedTimer clock;
+    QByteArray pending;
+    bool pressed = false;
+};
+
+void addBikeResponse(SimNode &node, const QByteArray &request, const QByteArray &reply) {
+    node.appResponses.insert(request + '\0', {reply + '\0'});
+}
+
+void configureBikeFixture(SimNode &node) {
+    node.setupValues.fault_code = FAULT_CODE_NONE;
+    node.appSilent = true;
+    addBikeResponse(node, "(assist-settings-send)",
+                    "settings 0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9 1.0 41 loaded 0 read");
+    addBikeResponse(node, "(bike-capabilities-send)",
+                    "bike-caps 1 schema=41 state=1 settings=1 distance=1 service=1"
+                    " foc=1 hall=1 encoder=1 gear=0 motor-tacho=1 wheel-tacho=0"
+                    " torque-zero=1 flash-interruption=1");
+    addBikeResponse(node, "(bike-state-send)",
+                    "bike-state 1 seq=1 uptime-ms=1000 assist=3 walk=0 scale=0.3 light=0 brake=0"
+                    " speed-valid=1 stationary=0 motor-idle=1 distance-source=0 distance-valid=1"
+                    " boot-m=1530 trip-m=12750 total-m=320123 distance-dirty=0 checkpoint-due=0"
+                    " service=idle gear-supported=0 cadence-rpm=0 torque-nm=0 torque-v=0.8");
+    addBikeResponse(node, "(bike-service-status)",
+                    "bike-service 1 state=idle operation=none job=0 result=read stored=0"
+                    " can-apply=0 can-store=0 can-release=0 can-recover=0");
+    addBikeResponse(node, "(bike-settings-send 'bike)",
+                    "bike-settings 1 bike read 0 assist-w=0.05 assist-type=0 spd-lmt-pdl=26"
+                    " spd-lmt-thr=6 time-pwr-off=2 time-unlock=10 unlock-mode=1");
+    addBikeResponse(node, "(bike-settings-send 'service)",
+                    "bike-settings 1 service read 0 current-min=-5 current-max=25"
+                    " openloop-erpm=1500 sensorless-erpm=4000");
+    addBikeResponse(node, "(bike-settings-send 'controller)",
+                    "bike-settings 1 controller read 0 m-motor-temp-sens-type=0"
+                    " l-in-current-max=25 l-current-max=40 l-watt-max=1200");
+}
+
+bool startFixture(SimulatedAdapter &simulator, const QByteArray &qml, bool bikeFixture) {
     SimNode node;
     node.name = "Dashboard simulator";
-    node.appQml = readFixture(":/preview/Dashboard.qml");
+    node.appQml = qml;
     node.setupValues = syntheticSetupValues();
+    if (bikeFixture) configureBikeFixture(node);
     simulator.nodes.insert(-1, node);
 
     // The upstream test simulator keeps a request history. This continuous
@@ -64,7 +205,8 @@ int main(int argc, char **argv) {
 
     QCommandLineParser parser;
     parser.addHelpOption();
-    parser.addOption({"simulate", "Render the built-in VESC protocol fixture."});
+    parser.addOption({"simulate", "Render QML through a synthetic VESC protocol fixture."});
+    parser.addOption({"simulation-qml", "Read QML from a mounted file instead of the built-in dashboard.", "file"});
     parser.addOption({"tcp-port", "Render from the connected bridge socket passed as stdin.", "port"});
     parser.addOption({"serve-fixture", "Serve a synthetic VESC fixture on an ephemeral IPv4 loopback port for verification."});
     parser.process(app);
@@ -74,7 +216,9 @@ int main(int argc, char **argv) {
     const bool external = parser.isSet("tcp-port");
     bool validPort = false;
     int port = parser.value("tcp-port").toInt(&validPort);
+    const bool bikeFixture = parser.isSet("simulation-qml");
     if (int(simulate) + int(serve) + int(external) != 1 || !parser.positionalArguments().isEmpty()
+        || (bikeFixture && !simulate)
         || (external && (!validPort || port < 1024 || port > 65535
                          || !qEnvironmentVariableIsSet("VESC_PREVIEW_CONNECTED_SOCKET")))) {
         sendEvent(output, {{"type", "error"}, {"message", "Select a simulator or a connected loopback bridge."}});
@@ -84,7 +228,12 @@ int main(int argc, char **argv) {
     SimulatedAdapter simulator("Dashboard simulator");
     QTimer telemetry;
     if (simulate || serve) {
-        if (!startFixture(simulator)) {
+        const auto qml = readFixture(bikeFixture ? parser.value("simulation-qml") : ":/preview/Dashboard.qml");
+        if (qml.isEmpty() || qml.size() > 1024 * 1024) {
+            sendEvent(output, {{"type", "error"}, {"message", "Could not read the simulator dashboard QML."}});
+            return 2;
+        }
+        if (!startFixture(simulator, qml, bikeFixture)) {
             sendEvent(output, {{"type", "error"}, {"message", "Could not start the loopback simulator."}});
             return 2;
         }
@@ -107,26 +256,26 @@ int main(int argc, char **argv) {
     HostController host(true); // Direct numeric loopback only, with no discovery.
     host.setPreferences(&preferences);
     host.attachContainer(window.contentItem());
+    PreviewControls controls(window, host);
 
     using Grab = QSharedPointer<QQuickItemGrabResult>;
     Grab pendingGrab;
     QByteArray previousFrame;
     QTimer capture;
-    capture.setInterval(200);
+    capture.setInterval(100);
     QObject::connect(&capture, &QTimer::timeout, &app, [&] {
         if (pendingGrab || host.stage() != "ready") return;
         auto item = window.contentItem();
-        pendingGrab = item->grabToImage(FrameSize);
+        pendingGrab = item->grabToImage(window.size());
         if (!pendingGrab) return;
         QObject::connect(pendingGrab.data(), &QQuickItemGrabResult::ready, &app, [&] {
             const auto grab = std::exchange(pendingGrab, Grab{});
             if (host.stage() != "ready" || grab->image().isNull()) return;
-            QByteArray jpeg;
-            QBuffer bytes(&jpeg);
-            if (!bytes.open(QIODevice::WriteOnly) || !grab->image().save(&bytes, "JPEG", 78)
-                || jpeg.size() > 384 * 1024 || previousFrame == jpeg) return;
+            const auto jpeg = encodeFrame(grab->image());
+            if (jpeg.isEmpty() || previousFrame == jpeg) return;
             previousFrame = jpeg;
-            sendEvent(output, {{"type", "frame"}, {"jpeg", QString::fromLatin1(jpeg.toBase64())}});
+            sendEvent(output, {{"type", "frame"}, {"jpeg", QString::fromLatin1(jpeg.toBase64())},
+                               {"width", grab->image().width()}, {"height", grab->image().height()}});
         });
     });
 

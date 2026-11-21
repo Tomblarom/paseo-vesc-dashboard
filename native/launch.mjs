@@ -3,13 +3,14 @@
 import { spawn } from "node:child_process";
 import { constants, existsSync, accessSync } from "node:fs";
 import { createConnection } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const local = dirname(here);
 const renderer = join(here, "vesc-dashboard-qt");
 const transport = process.argv.slice(2);
+const controlFd = 3;
 
 function emitError(message) {
   process.stdout.write(JSON.stringify({ type: "error", message }) + "\n");
@@ -82,6 +83,13 @@ async function run() {
   if (existsSync(qmlOverlay)) {
     args.push("--ro-bind", qmlOverlay, "/extra-qml", "--setenv", "QML2_IMPORT_PATH", "/extra-qml");
   }
+  const rendererArgs = [...transport];
+  const simulationQml = process.env.VESC_PREVIEW_QML_FILE;
+  if (simulate && simulationQml) {
+    if (!isAbsolute(simulationQml)) throw new Error("Simulation QML requires an absolute host path.");
+    args.push("--ro-bind", simulationQml, "/preview-source.qml");
+    rendererArgs.push("--simulation-qml", "/preview-source.qml");
+  }
   if (!simulate) {
     try {
       bridge = await connectBridge(port);
@@ -96,11 +104,18 @@ async function run() {
   }
 
   // The sandbox has its own network, with only the selected TCP descriptor
-  // inherited as stdin. Process lifetime is tied to the parent-side stdin.
-  child = spawn(bubblewrap, [...args, "--", "/renderer", ...transport], {
-    stdio: [bridge ?? "ignore", "inherit", "ignore"],
+  // inherited as stdin. The separate control descriptor carries viewport
+  // updates and pointer events from the parent-side stdin.
+  child = spawn(bubblewrap, [...args, "--", "/renderer", ...rendererArgs], {
+    stdio: [bridge ?? "ignore", "inherit", "ignore", "pipe"],
   });
   bridge?.destroy();
+  const controls = child.stdio[controlFd];
+  controls.on("error", () => {
+    process.stdin.unpipe(controls);
+    child.kill("SIGTERM");
+  });
+  process.stdin.pipe(controls);
   await new Promise((resolve, reject) => {
     child.once("error", () => reject(new Error("Could not start the Qt preview sandbox.")));
     child.once("close", (code) => {

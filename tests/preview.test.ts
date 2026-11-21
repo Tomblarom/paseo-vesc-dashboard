@@ -1,9 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { access } from "node:fs/promises";
-import { dirname } from "node:path";
-import { PreviewManager, minimalChildEnv } from "../server/preview";
-import { decodeJpeg, installFixture, pidAlive, waitFor, type HelloPayload } from "./helpers";
+import { access, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { minimalChildEnv } from "../server/child-env";
+import { PreviewManager } from "../server/preview";
+import {
+  decodeJpeg,
+  installFixture,
+  pidAlive,
+  portOpen,
+  readFakeSocat,
+  waitFor,
+  type HelloPayload,
+} from "./helpers";
 
 const FAST = { startupTimeoutMs: 5000, leaseMs: 30_000, gracefulMs: 500, termMs: 500, killMs: 500 };
 
@@ -65,6 +75,34 @@ test("tcp start passes the port through", async () => {
     assert.deepEqual(hello.argv, ["--tcp-port", "5555"]);
     assert.equal(manager.status("o").port, 5555);
     await manager.stop("o");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("only the active preview owner can deliver input and resize the framebuffer", async () => {
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  try {
+    const owner = "owner-1";
+    const started = await manager.start({ mode: "simulate", owner });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    await waitFor(() => manager.frame(owner).seq === 4, 5000, "initial frames");
+
+    const { startedAt } = started;
+    const events = [{ phase: "press" as const, x: 0.5, y: 0.25 }];
+    assert.equal(manager.status("observer").owner, undefined);
+    assert.equal(manager.pointer({ owner: "observer", startedAt, events }).accepted, false);
+    assert.equal(manager.pointer({ owner, startedAt: "previous-run", events }).accepted, false);
+    assert.equal(manager.pointer({ owner, startedAt, events }).accepted, true);
+    await waitFor(() => manager.frame(owner).seq === 5, 5000, "relayed pointer");
+    assert.deepEqual(decodeJpeg(manager.frame(owner).jpeg!), { type: "pointer", events });
+
+    assert.equal(manager.resize({ owner, startedAt, width: 600, height: 900 }).accepted, true);
+    await waitFor(() => manager.frame(owner).seq === 6, 5000, "resized frame");
+    const frame = manager.frame(owner, 6);
+    assert.deepEqual([frame.width, frame.height, frame.fresh], [600, 900, false]);
   } finally {
     await manager.dispose();
   }
@@ -293,6 +331,204 @@ test("SIGTERM-ignoring renderer is stopped via SIGKILL", async () => {
     await manager.stop("o");
     assert.equal(manager.status().state, "idle");
     await waitFor(() => !pidAlive(hello.pid), 5000, "SIGKILL reap");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+function vescSettings(vescDevice: string) {
+  return { vescDevice, simulationCheckout: "" };
+}
+
+test("vesc start bridges the host device to the renderer", async () => {
+  const socat = await installFixture("fake-socat.mjs");
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    socatPath: socat,
+    readTransportSettings: async () => vescSettings("/dev/null"),
+    ...FAST,
+  });
+  try {
+    const started = await manager.start({ mode: "vesc", owner: "o" });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    assert.equal(started.mode, "vesc");
+    assert.equal("port" in started, false);
+    const hello = await firstFrame(manager, "o");
+    const record = await readFakeSocat(socat);
+    assert.ok(record.port);
+    assert.deepEqual(hello.argv, ["--tcp-port", String(record.port)]);
+    const status = manager.status("o");
+    assert.equal(status.mode, "vesc");
+    assert.equal(status.port, undefined);
+    await manager.stop("o");
+    assert.equal(manager.status().state, "idle");
+    await waitFor(() => !pidAlive(hello.pid), 5000, "renderer reap");
+    assert.equal(await portOpen(record.port), false);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("vesc start without a configured device reports clearly", async () => {
+  const socat = await installFixture("fake-socat.mjs");
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    socatPath: socat,
+    readTransportSettings: async () => vescSettings(""),
+    ...FAST,
+  });
+  try {
+    const started = await manager.start({ mode: "vesc", owner: "o" });
+    assert.equal(started.ok, false);
+    if (started.ok) return;
+    assert.equal(started.reason, "unavailable");
+    assert.match(started.message, /No VESC device configured/);
+    assert.equal(manager.status().state, "error");
+    const cleared = await manager.stop("o");
+    assert.equal(cleared.stopped, true);
+    assert.equal(manager.status().state, "idle");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("repeat vesc connects each get a fresh bridge", async () => {
+  const socat = await installFixture("fake-socat.mjs");
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    socatPath: socat,
+    readTransportSettings: async () => vescSettings("/dev/null"),
+    ...FAST,
+  });
+  try {
+    for (let round = 0; round < 2; round += 1) {
+      const started = await manager.start({ mode: "vesc", owner: "o" });
+      assert.equal(started.ok, true);
+      const hello = await firstFrame(manager, "o");
+      const record = await readFakeSocat(socat);
+      assert.deepEqual(hello.argv, ["--tcp-port", String(record.port)]);
+      await manager.stop("o");
+      assert.equal(manager.status().state, "idle");
+      await waitFor(() => !pidAlive(hello.pid), 5000, `renderer reap round ${round}`);
+      assert.equal(await portOpen(record.port!), false);
+    }
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("renderer close before dialing still reaps the bridge listener", async () => {
+  const socat = await installFixture("fake-socat.mjs");
+  const renderer = await installFixture("exit-code.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    socatPath: socat,
+    readTransportSettings: async () => vescSettings("/dev/null"),
+    ...FAST,
+  });
+  try {
+    const started = await manager.start({ mode: "vesc", owner: "o" });
+    assert.equal(started.ok, true);
+    await waitFor(() => manager.status().state === "error", 5000, "disconnect");
+    assert.match(manager.status().error ?? "", /disconnected \(exit code 3\)/);
+    const record = await readFakeSocat(socat);
+    assert.ok(record.port);
+    await waitFor(async () => !(await portOpen(record.port!)), 5000, "bridge reap");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("stop after an unexpected close waits for bridge release", async () => {
+  const socat = await installFixture("fake-socat.mjs");
+  const renderer = await installFixture("exit-code.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    socatPath: socat,
+    readTransportSettings: async () => vescSettings("/dev/null"),
+    ...FAST,
+  });
+  try {
+    await manager.start({ mode: "vesc", owner: "o" });
+    await waitFor(() => manager.status().state === "error", 5000, "disconnect");
+    const record = await readFakeSocat(socat);
+    assert.ok(record.port);
+    await manager.stop("o");
+    assert.equal(manager.status().state, "idle");
+    assert.equal(await portOpen(record.port), false);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("bridge death during a preview fails the session", async () => {
+  const socat = await installFixture("fake-socat.mjs");
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    socatPath: socat,
+    readTransportSettings: async () => vescSettings("/dev/null"),
+    ...FAST,
+  });
+  try {
+    await manager.start({ mode: "vesc", owner: "o" });
+    const hello = await firstFrame(manager, "o");
+    const record = await readFakeSocat(socat);
+    assert.ok(record.pid);
+    process.kill(record.pid!, "SIGKILL");
+    await waitFor(() => manager.status().state === "error", 5000, "bridge failure");
+    assert.match(manager.status().error ?? "", /VESC bridge disconnected/);
+    await waitFor(() => !pidAlive(hello.pid), 5000, "renderer reap");
+    await manager.stop("o");
+    assert.equal(manager.status().state, "idle");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("simulate passes the resolved checkout QML to the renderer", async () => {
+  const checkout = await mkdtemp(join(tmpdir(), "vesc-sim-"));
+  await writeFile(join(checkout, "ebike.qml"), "Item {}");
+  const expected = await realpath(join(checkout, "ebike.qml"));
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    readTransportSettings: async () => ({ vescDevice: "", simulationCheckout: checkout }),
+    ...FAST,
+  });
+  try {
+    const started = await manager.start({ mode: "simulate", owner: "o" });
+    assert.equal(started.ok, true);
+    const hello = await firstFrame(manager, "o");
+    assert.deepEqual(hello.argv, ["--simulate"]);
+    assert.equal(hello.env.VESC_PREVIEW_QML_FILE, expected);
+    await manager.stop("o");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("simulate without QML in a set checkout reports clearly", async () => {
+  const checkout = await mkdtemp(join(tmpdir(), "vesc-sim-"));
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    readTransportSettings: async () => ({ vescDevice: "", simulationCheckout: checkout }),
+    ...FAST,
+  });
+  try {
+    const started = await manager.start({ mode: "simulate", owner: "o" });
+    assert.equal(started.ok, false);
+    if (started.ok) return;
+    assert.equal(started.reason, "unavailable");
+    assert.match(started.message, /No dashboard QML/);
+    assert.equal(manager.status().state, "error");
+    await manager.stop("o");
+    assert.equal(manager.status().state, "idle");
   } finally {
     await manager.dispose();
   }

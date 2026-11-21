@@ -3,13 +3,21 @@ import { spawnProcess } from "@getpaseo/plugin/server";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { access, constants, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { minimalChildEnv } from "./child-env";
+import { QML_FILE_ENV, resolveSimulationQml } from "./qml-source";
+import { startVescBridge, type VescBridge } from "./vesc-bridge";
 import {
   PREVIEW_MAX_FRAME_BASE64,
   PREVIEW_MAX_MESSAGE,
   PREVIEW_MAX_PORT,
+  PREVIEW_MAX_VIEWPORT,
+  PREVIEW_MAX_VIEWPORT_PIXELS,
   PREVIEW_MIN_PORT,
+  PREVIEW_MIN_VIEWPORT,
   previewFrame,
+  previewPointer,
+  previewResize,
   previewStart,
   previewStatus,
   previewStop,
@@ -32,12 +40,21 @@ export const DEFAULT_KILL_MS = 2_000;
 const MAX_LINE_BYTES = 640 * 1024;
 // Slack for a partial line still arriving in chunks before it counts as oversize.
 const MAX_BUFFER_BYTES = MAX_LINE_BYTES + 64 * 1024;
+const MAX_CONTROL_BUFFER = 4096;
 const STDERR_TAIL_CHARS = 4096;
 const STDERR_HINT_CHARS = 160;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
 
+export interface TransportSettings {
+  vescDevice: string;
+  simulationCheckout: string;
+}
+
 export interface PreviewManagerOptions {
   rendererPath: string | (() => Promise<string>);
+  readTransportSettings?: () => Promise<TransportSettings>;
+  socatPath?: string;
+  bridgeListenTimeoutMs?: number;
   startupTimeoutMs?: number;
   leaseMs?: number;
   gracefulMs?: number;
@@ -48,13 +65,15 @@ export interface PreviewManagerOptions {
 
 interface ActiveSession {
   owner: string;
-  mode: "simulate" | "tcp";
+  mode: "simulate" | "tcp" | "vesc";
   port?: number;
+  bridge?: VescBridge;
   child: ChildProcessWithoutNullStreams;
   startedAt: string;
   leaseUntil: number;
   state: Exclude<PreviewState, "idle" | "error">;
   lastJpeg?: string;
+  viewport?: { width: number; height: number };
   lastFrameAt?: string;
   tmpHome: string;
   buffer: string;
@@ -73,6 +92,9 @@ interface ActiveSession {
  */
 export class PreviewManager {
   private readonly rendererPath: PreviewManagerOptions["rendererPath"];
+  private readonly readTransportSettings: () => Promise<TransportSettings>;
+  private readonly socatPath: string | undefined;
+  private readonly bridgeListenTimeoutMs: number | undefined;
   private readonly startupTimeoutMs: number;
   private readonly leaseMs: number;
   private readonly gracefulMs: number;
@@ -87,6 +109,12 @@ export class PreviewManager {
 
   constructor(options: PreviewManagerOptions) {
     this.rendererPath = options.rendererPath;
+    this.readTransportSettings = options.readTransportSettings ?? (async () => ({
+      vescDevice: "",
+      simulationCheckout: "",
+    }));
+    this.socatPath = options.socatPath;
+    this.bridgeListenTimeoutMs = options.bridgeListenTimeoutMs;
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
     this.gracefulMs = options.gracefulMs ?? DEFAULT_GRACEFUL_MS;
@@ -136,15 +164,29 @@ export class PreviewManager {
       }
 
       const tmpHome = await mkdtemp(join(tmpdir(), "vesc-dashboard-"));
-      const args = input.mode === "simulate" ? ["--simulate"] : ["--tcp-port", String(input.port)];
+      let transport: { args: string[]; qmlFile?: string; bridge?: VescBridge };
+      try {
+        transport = await this.resolveTransport(input, tmpHome);
+      } catch (error) {
+        await this.removeTempHome(tmpHome);
+        const message = cleanMessage(
+          error instanceof Error ? error.message : String(error),
+          "Could not start the preview.",
+        );
+        this.lastError = { message, at: this.isoNow() };
+        return this.startFailed("unavailable", message, "error");
+      }
       let child: ChildProcessWithoutNullStreams;
       try {
-        child = spawnProcess(rendererPath, args, {
+        const env = minimalChildEnv(tmpHome);
+        if (transport.qmlFile !== undefined) env[QML_FILE_ENV] = transport.qmlFile;
+        child = spawnProcess(rendererPath, transport.args, {
           stdio: "pipe",
           cwd: tmpHome,
-          env: minimalChildEnv(tmpHome),
+          env,
         });
       } catch (error) {
+        await transport.bridge?.stop().catch(() => {});
         await this.removeTempHome(tmpHome);
         const message = `Renderer unavailable: ${shortError(error)}.`;
         this.lastError = { message, at: this.isoNow() };
@@ -156,6 +198,7 @@ export class PreviewManager {
         owner: input.owner,
         mode: input.mode,
         port: input.mode === "tcp" ? input.port : undefined,
+        bridge: transport.bridge,
         child,
         startedAt,
         leaseUntil: this.now() + this.leaseMs,
@@ -235,7 +278,7 @@ export class PreviewManager {
       state: current.state,
       mode: current.mode,
       ...(current.port === undefined ? {} : { port: current.port }),
-      owner: current.owner,
+      ...(owner === current.owner ? { owner } : {}),
       startedAt: current.startedAt,
       ...(current.lastFrameAt === undefined ? {} : { lastFrameAt: current.lastFrameAt }),
       seq: this.seq,
@@ -256,8 +299,33 @@ export class PreviewManager {
       state: current.state,
       seq: this.seq,
       ...(fresh && current.lastJpeg !== undefined ? { jpeg: current.lastJpeg } : {}),
+      ...current.viewport,
       fresh,
     };
+  }
+
+  pointer({ owner, startedAt, events }: RpcInput<typeof previewPointer>) {
+    return this.control(owner, startedAt, { type: "pointer", events });
+  }
+
+  resize({ owner, startedAt, width, height }: RpcInput<typeof previewResize>) {
+    return this.control(owner, startedAt, { type: "resize", width, height });
+  }
+
+  private control(owner: string, startedAt: string, event: object): { accepted: boolean } {
+    const session = this.session;
+    if (
+      !session || session.owner !== owner || session.startedAt !== startedAt ||
+      session.state !== "running" || !this.leaseAlive(session)
+    ) return { accepted: false };
+
+    const input = session.child.stdin;
+    if (!input.writable || input.destroyed || input.writableLength >= MAX_CONTROL_BUFFER) {
+      return { accepted: false };
+    }
+    input.write(JSON.stringify(event) + "\n");
+    this.refreshLease(owner);
+    return { accepted: true };
   }
 
   dispose(): Promise<void> {
@@ -364,6 +432,9 @@ export class PreviewManager {
       }
       this.seq += 1;
       session.lastJpeg = jpeg;
+      const { width, height } = event as { width?: unknown; height?: unknown };
+      session.viewport = isViewportSide(width) && isViewportSide(height) &&
+        width * height <= PREVIEW_MAX_VIEWPORT_PIXELS ? { width, height } : undefined;
       session.lastFrameAt = this.isoNow();
       if (session.state === "starting") {
         session.state = "running";
@@ -392,6 +463,22 @@ export class PreviewManager {
       void this.removeTempHome(session.tmpHome);
       return;
     }
+    // An unexpected renderer close owns no other cleanup: chain the bridge
+    // stop behind the same reaping promise awaited by start/stop/dispose (as
+    // in failSession), so a new start cannot grab the device before the old
+    // bridge releases it.
+    if (session.bridge) {
+      const bridge = session.bridge;
+      session.bridge = undefined;
+      this.reaping = bridge
+        .stop()
+        .catch((error: unknown) => {
+          console.error("vesc-dashboard: failed to stop VESC bridge", error);
+        })
+        .finally(() => {
+          this.reaping = undefined;
+        });
+    }
     const hint = stderrHint(session.stderrTail);
     const ending =
       code !== null ? `exit code ${code}` : signal !== null ? `signal ${signal}` : "exit";
@@ -414,6 +501,39 @@ export class PreviewManager {
     });
   }
 
+  /**
+   * Resolve the backend source for a start: host settings are re-read every
+   * time, so device and checkout changes take effect on the next start. VESC
+   * mode brings up a supervised loopback bridge to the host-configured
+   * character device; simulate mode resolves the dashboard QML (or keeps the
+   * built-in Qt resource path); legacy TCP passes its port straight through.
+   */
+  private async resolveTransport(
+    input: PreviewStartInput,
+    tmpHome: string,
+  ): Promise<{ args: string[]; qmlFile?: string; bridge?: VescBridge }> {
+    if (input.mode === "tcp") return { args: ["--tcp-port", String(input.port)] };
+    const settings = await this.readTransportSettings();
+    if (input.mode === "vesc") {
+      const bridge = await startVescBridge({
+        device: settings.vescDevice,
+        tmpHome,
+        socatPath: this.socatPath,
+        listenTimeoutMs: this.bridgeListenTimeoutMs,
+        termMs: this.termMs,
+        killMs: this.killMs,
+        onUnexpectedExit: (message) => {
+          const current = this.session;
+          if (current?.bridge === bridge) this.failSession(current, message);
+        },
+      });
+      return { args: ["--tcp-port", String(bridge.port)], bridge };
+    }
+    const qml = await resolveSimulationQml(settings.simulationCheckout);
+    if (!qml.ok) throw new Error(qml.message);
+    return { args: ["--simulate"], qmlFile: qml.path };
+  }
+
   private detach(session: ActiveSession): void {
     if (this.session === session) this.session = undefined;
     this.clearTimers(session);
@@ -421,11 +541,24 @@ export class PreviewManager {
 
   /**
    * Close stdin for a graceful exit, then escalate SIGTERM/SIGKILL on bounded
-   * waits. Detaches the session first so concurrent stops are no-ops.
+   * waits. Detaches the session first so concurrent stops are no-ops. A VESC
+   * bridge always stops with its session, after the renderer is reaped.
    */
   private async shutdownDetached(session: ActiveSession, _reason: string): Promise<void> {
     session.expectExit = true;
     this.detach(session);
+    try {
+      await this.shutdownRenderer(session);
+    } finally {
+      if (session.bridge) {
+        await session.bridge.stop().catch((error: unknown) => {
+          console.error("vesc-dashboard: failed to stop VESC bridge", error);
+        });
+      }
+    }
+  }
+
+  private async shutdownRenderer(session: ActiveSession): Promise<void> {
     const { child } = session;
     try {
       child.stdin.end();
@@ -537,24 +670,9 @@ function isValidPort(port: unknown): port is number {
   );
 }
 
-/**
- * Minimal explicit child environment: temp HOME/XDG paths, no inherited
- * secrets. PATH is constructed, never inherited: the running runtime's own
- * node directory first (the bundled launcher is a node script with an
- * `env node` shebang, and daemon node locations vary), then the system
- * default directories.
- */
-export function minimalChildEnv(tmpHome: string): NodeJS.ProcessEnv {
-  const dirs = [dirname(process.execPath), "/usr/local/bin", "/usr/bin", "/bin"];
-  return {
-    PATH: [...new Set(dirs)].join(":"),
-    HOME: tmpHome,
-    TMPDIR: tmpHome,
-    XDG_RUNTIME_DIR: tmpHome,
-    XDG_CACHE_HOME: tmpHome,
-    XDG_CONFIG_HOME: tmpHome,
-    XDG_DATA_HOME: tmpHome,
-  };
+function isViewportSide(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) &&
+    value >= PREVIEW_MIN_VIEWPORT && value <= PREVIEW_MAX_VIEWPORT;
 }
 
 function cleanMessage(value: unknown, fallback: string): string {

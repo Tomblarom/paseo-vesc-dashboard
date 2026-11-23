@@ -42,11 +42,13 @@ export type PreviewState = z.infer<typeof previewStateSchema>;
 // VESC mode takes no port or device from the caller: the server uses the
 // host-configured character device and a supervised loopback bridge. The TCP
 // variant stays for backwards compatibility; the panel no longer offers it.
+// cockpit selects the mobile cockpit variant of platform-selecting QML;
+// flipping it restarts the run, like any other start-parameter change.
 export const previewStart = defineRpc({
   name: "vesc.preview.start",
   input: z.discriminatedUnion("mode", [
-    z.object({ mode: z.literal("simulate"), owner: ownerSchema }),
-    z.object({ mode: z.literal("vesc"), owner: ownerSchema }),
+    z.object({ mode: z.literal("simulate"), owner: ownerSchema, cockpit: z.boolean().optional() }),
+    z.object({ mode: z.literal("vesc"), owner: ownerSchema, cockpit: z.boolean().optional() }),
     z.object({
       mode: z.literal("tcp"),
       port: portSchema,
@@ -95,6 +97,7 @@ export const previewStatus = defineRpc({
     startedAt: z.string().optional(),
     lastFrameAt: z.string().optional(),
     seq: z.number().int().min(0).optional(),
+    cockpitAvailable: z.boolean().optional(),
     error: messageSchema.optional(),
   }),
 });

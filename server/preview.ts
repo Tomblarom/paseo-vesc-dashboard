@@ -67,6 +67,8 @@ interface ActiveSession {
   owner: string;
   mode: "simulate" | "tcp" | "vesc";
   port?: number;
+  cockpit: boolean;
+  cockpitAvailable?: boolean;
   bridge?: VescBridge;
   child: ChildProcessWithoutNullStreams;
   startedAt: string;
@@ -163,7 +165,7 @@ export class PreviewManager {
         return this.startFailed("unavailable", runnable.message, "error");
       }
 
-      const tmpHome = await mkdtemp(join(tmpdir(), "vesc-dashboard-"));
+      const tmpHome = await mkdtemp(join(tmpdir(), "paseo-vesc-dashboard-"));
       let transport: { args: string[]; qmlFile?: string; bridge?: VescBridge };
       try {
         transport = await this.resolveTransport(input, tmpHome);
@@ -198,6 +200,7 @@ export class PreviewManager {
         owner: input.owner,
         mode: input.mode,
         port: input.mode === "tcp" ? input.port : undefined,
+        cockpit: input.mode === "tcp" ? false : (input.cockpit ?? false),
         bridge: transport.bridge,
         child,
         startedAt,
@@ -282,6 +285,7 @@ export class PreviewManager {
       startedAt: current.startedAt,
       ...(current.lastFrameAt === undefined ? {} : { lastFrameAt: current.lastFrameAt }),
       seq: this.seq,
+      ...(current.cockpitAvailable === undefined ? {} : { cockpitAvailable: current.cockpitAvailable }),
     };
   }
 
@@ -435,6 +439,8 @@ export class PreviewManager {
       const { width, height } = event as { width?: unknown; height?: unknown };
       session.viewport = isViewportSide(width) && isViewportSide(height) &&
         width * height <= PREVIEW_MAX_VIEWPORT_PIXELS ? { width, height } : undefined;
+      const { cockpit } = event as { cockpit?: unknown };
+      if (typeof cockpit === "boolean") session.cockpitAvailable = cockpit;
       session.lastFrameAt = this.isoNow();
       if (session.state === "starting") {
         session.state = "running";
@@ -473,7 +479,7 @@ export class PreviewManager {
       this.reaping = bridge
         .stop()
         .catch((error: unknown) => {
-          console.error("vesc-dashboard: failed to stop VESC bridge", error);
+          console.error("paseo-vesc-dashboard: failed to stop VESC bridge", error);
         })
         .finally(() => {
           this.reaping = undefined;
@@ -513,6 +519,7 @@ export class PreviewManager {
     tmpHome: string,
   ): Promise<{ args: string[]; qmlFile?: string; bridge?: VescBridge }> {
     if (input.mode === "tcp") return { args: ["--tcp-port", String(input.port)] };
+    const cockpitArgs = input.cockpit ?? false ? ["--cockpit"] : [];
     const settings = await this.readTransportSettings();
     if (input.mode === "vesc") {
       const bridge = await startVescBridge({
@@ -527,11 +534,11 @@ export class PreviewManager {
           if (current?.bridge === bridge) this.failSession(current, message);
         },
       });
-      return { args: ["--tcp-port", String(bridge.port)], bridge };
+      return { args: ["--tcp-port", String(bridge.port), ...cockpitArgs], bridge };
     }
     const qml = await resolveSimulationQml(settings.simulationCheckout);
     if (!qml.ok) throw new Error(qml.message);
-    return { args: ["--simulate"], qmlFile: qml.path };
+    return { args: ["--simulate", ...cockpitArgs], qmlFile: qml.path };
   }
 
   private detach(session: ActiveSession): void {
@@ -552,7 +559,7 @@ export class PreviewManager {
     } finally {
       if (session.bridge) {
         await session.bridge.stop().catch((error: unknown) => {
-          console.error("vesc-dashboard: failed to stop VESC bridge", error);
+          console.error("paseo-vesc-dashboard: failed to stop VESC bridge", error);
         });
       }
     }
@@ -626,7 +633,7 @@ export class PreviewManager {
     try {
       await rm(tmpHome, { recursive: true, force: true });
     } catch (error) {
-      console.error(`vesc-dashboard: failed to remove temp home ${tmpHome}`, error);
+      console.error(`paseo-vesc-dashboard: failed to remove temp home ${tmpHome}`, error);
     }
   }
 
@@ -658,7 +665,7 @@ export class PreviewManager {
 function sameParams(session: ActiveSession, input: PreviewStartInput): boolean {
   if (session.mode !== input.mode) return false;
   if (input.mode === "tcp") return session.port === input.port;
-  return true;
+  return session.cockpit === (input.cockpit ?? false);
 }
 
 function isValidPort(port: unknown): port is number {

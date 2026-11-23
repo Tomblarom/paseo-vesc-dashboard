@@ -1,5 +1,5 @@
 {
-  "id": "vesc-dashboard",
+  "id": "paseo-vesc-dashboard",
   "name": "VESC Dashboard",
   "description": "Interactive Qt QML preview from a VESC or a simulator, with full screen and viewport controls.",
   "media": [],

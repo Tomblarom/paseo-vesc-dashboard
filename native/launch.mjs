@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const local = dirname(here);
-const renderer = join(here, "vesc-dashboard-qt");
+const renderer = join(here, "paseo-vesc-dashboard-qt");
 const transport = process.argv.slice(2);
 const controlFd = 3;
 
@@ -53,10 +53,13 @@ function stop() {
 }
 
 async function run() {
-  const simulate = transport.length === 1 && transport[0] === "--simulate";
-  const port = Number(transport[1]);
-  if (!simulate && (transport.length !== 2 || transport[0] !== "--tcp-port" ||
-      !/^\d+$/.test(transport[1]) || port < 1024 || port > 65535)) {
+  // An optional trailing --cockpit selects the mobile cockpit variant; it is
+  // forwarded to the renderer untouched.
+  const base = transport[transport.length - 1] === "--cockpit" ? transport.slice(0, -1) : transport;
+  const simulate = base.length === 1 && base[0] === "--simulate";
+  const port = Number(base[1]);
+  if (!simulate && (base.length !== 2 || base[0] !== "--tcp-port" ||
+      !/^\d+$/.test(base[1]) || port < 1024 || port > 65535)) {
     throw new Error("Select a simulator or a valid IPv4 loopback port.");
   }
   if (!bubblewrap || !existsSync(renderer)) {

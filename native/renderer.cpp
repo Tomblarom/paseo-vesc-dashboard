@@ -193,6 +193,24 @@ void varyTelemetry(QTimer &timer, SimulatedAdapter &simulator) {
 }
 }
 
+// Landscape cockpit support, called from the patched HostController::loadSource
+// (see native/prepare.mjs). Mirrors the ebike simulate_platform test trick:
+// Qt.platform.os is supplied by Qt and cannot be set through the host context,
+// so the renderer swaps it for "android" on an in-memory copy. Controller
+// bytes and checkout files stay untouched. Also reports whether the served
+// QML selects views by platform at all, so the panel only offers the toggle
+// when it does something.
+bool g_previewCockpit = false;
+bool g_previewCockpitAvailable = false;
+
+QByteArray previewCockpitSource(const QByteArray &source) {
+    g_previewCockpitAvailable = source.contains("Qt.platform.os");
+    if (!g_previewCockpit || !g_previewCockpitAvailable) return source;
+    QByteArray shown(source);
+    shown.replace("Qt.platform.os", "\"android\"");
+    return shown;
+}
+
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("VESC");
@@ -209,6 +227,7 @@ int main(int argc, char **argv) {
     parser.addOption({"simulation-qml", "Read QML from a mounted file instead of the built-in dashboard.", "file"});
     parser.addOption({"tcp-port", "Render from the connected bridge socket passed as stdin.", "port"});
     parser.addOption({"serve-fixture", "Serve a synthetic VESC fixture on an ephemeral IPv4 loopback port for verification."});
+    parser.addOption({"cockpit", "Render the mobile cockpit variant of platform-selecting QML."});
     parser.process(app);
 
     const bool simulate = parser.isSet("simulate");
@@ -217,8 +236,9 @@ int main(int argc, char **argv) {
     bool validPort = false;
     int port = parser.value("tcp-port").toInt(&validPort);
     const bool bikeFixture = parser.isSet("simulation-qml");
+    g_previewCockpit = parser.isSet("cockpit");
     if (int(simulate) + int(serve) + int(external) != 1 || !parser.positionalArguments().isEmpty()
-        || (bikeFixture && !simulate)
+        || (bikeFixture && !simulate && !serve)
         || (external && (!validPort || port < 1024 || port > 65535
                          || !qEnvironmentVariableIsSet("VESC_PREVIEW_CONNECTED_SOCKET")))) {
         sendEvent(output, {{"type", "error"}, {"message", "Select a simulator or a connected loopback bridge."}});
@@ -275,7 +295,8 @@ int main(int argc, char **argv) {
             if (jpeg.isEmpty() || previousFrame == jpeg) return;
             previousFrame = jpeg;
             sendEvent(output, {{"type", "frame"}, {"jpeg", QString::fromLatin1(jpeg.toBase64())},
-                               {"width", grab->image().width()}, {"height", grab->image().height()}});
+                               {"width", grab->image().width()}, {"height", grab->image().height()},
+                               {"cockpit", g_previewCockpitAvailable}});
         });
     });
 

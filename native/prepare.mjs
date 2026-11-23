@@ -52,9 +52,21 @@ const narrowerAllowlist = `command == COMM_GET_VALUES || command == COMM_GET_VAL
         };
         const bool previewRead = allowed || (command == COMM_CUSTOM_APP_DATA && appReads.contains(appRead));`;
 const previewController = replacePinned(controller, allowlist, narrowerAllowlist);
-writeFileSync(join(build, "hostcontroller.cpp"), replacePinned(
+const previewGateway = replacePinned(
   previewController, "if (!routeOk || !allowed || !boundedAppData)",
   "if (!routeOk || !previewRead || !boundedAppData)",
+);
+// Landscape cockpit: both serve paths (simulator fixture and controller
+// download) converge on loadSource, so one hook applies the platform shim in
+// native/renderer.cpp to the in-memory copy. Sources stay untouched.
+const loadSourceDef = "void HostController::loadSource(const QByteArray &source) {";
+const withCockpitDecl = replacePinned(
+  previewGateway, loadSourceDef,
+  "QByteArray previewCockpitSource(const QByteArray &source);\n\n" + loadSourceDef,
+);
+writeFileSync(join(build, "hostcontroller.cpp"), replacePinned(
+  withCockpitDecl, '+ source, QUrl("qrc:/host/Controller.qml")',
+  '+ previewCockpitSource(source), QUrl("qrc:/host/Controller.qml")',
 ));
 
 const [dark, light] = read(join(vesc, "main.cpp"))

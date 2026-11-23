@@ -2,8 +2,8 @@
 
 Open **Open VESC dashboard** in the workspace Command Center. Select **Connect
 VESC** for the controller attached to the Paseo host or **Simulator** for the QML
-from the configured `ebike_pkg` checkout with synthetic telemetry. **Stop** ends
-the preview and releases its connection.
+from the configured `ebike_pkg` checkout with synthetic telemetry. The button
+used to start turns into **Stop** and ends the preview, releasing its connection.
 
 ## Load a controller dashboard
 
@@ -14,6 +14,9 @@ opens the same session full screen. Close it with **Close**, Android Back or Web
 Escape. The viewport fills the visible panel height when the preview starts and
 when the available height changes. Drag the grip on the lower edge to adjust
 the Qt viewport height in either view. Its width follows the space in Paseo.
+In landscape, a floating **Cockpit** button switches a platform-selecting
+dashboard to the mobile driving view; **Setup** switches back to the desktop
+configuration. Portrait views are unaffected.
 
 The native transport permits identity, discovery, QML and telemetry requests.
 It also permits the known read requests of the VESC E-Bike UI.
@@ -56,7 +59,7 @@ paseo plugin install "$PWD"
 In Paseo's host settings, open **VESC Dashboard** and set **Renderer checkout** to
 this plugin's absolute path. Enter the controller's serial path as **VESC device**
 and the absolute path to `ebike_pkg` as **Simulation checkout**. After source
-changes, rebuild as needed and run `paseo plugin reload vesc-dashboard`. The native
+changes, rebuild as needed and run `paseo plugin reload paseo-vesc-dashboard`. The native
 build keeps its pinned sources and build products in `.local/`.
 
 The [VESC QML Host](https://github.com/Tomblarom/vesc_qml_host) and

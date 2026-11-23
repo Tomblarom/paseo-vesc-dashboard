@@ -234,7 +234,7 @@ test("startup timeout ends a silent renderer", async () => {
 
 test("missing renderer reports unavailable and stop clears it", async () => {
   const manager = new PreviewManager({
-    rendererPath: "/nonexistent/vesc-dashboard-renderer",
+    rendererPath: "/nonexistent/paseo-vesc-dashboard-renderer",
     ...FAST,
   });
   try {
@@ -531,5 +531,85 @@ test("simulate without QML in a set checkout reports clearly", async () => {
     assert.equal(manager.status().state, "idle");
   } finally {
     await manager.dispose();
+  }
+});
+
+test("cockpit flag restarts simulate with --cockpit", async () => {
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  try {
+    const owner = "owner-1";
+    const first = await manager.start({ mode: "simulate", owner });
+    assert.equal(first.ok, true);
+    if (!first.ok) return;
+    const hello = await firstFrame(manager, owner);
+    assert.deepEqual(hello.argv, ["--simulate"]);
+
+    const flipped = await manager.start({ mode: "simulate", owner, cockpit: true });
+    assert.equal(flipped.ok, true);
+    if (!flipped.ok) return;
+    assert.notEqual(flipped.startedAt, first.startedAt);
+    const hello2 = await firstFrame(manager, owner);
+    assert.notEqual(hello2.pid, hello.pid);
+    assert.deepEqual(hello2.argv, ["--simulate", "--cockpit"]);
+
+    const same = await manager.start({ mode: "simulate", owner, cockpit: true });
+    assert.equal(same.ok, true);
+    if (!same.ok) return;
+    assert.equal(same.startedAt, flipped.startedAt);
+    await manager.stop(owner);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("vesc start with cockpit passes the flag after the bridge port", async () => {
+  const socat = await installFixture("fake-socat.mjs");
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    socatPath: socat,
+    readTransportSettings: async () => vescSettings("/dev/null"),
+    ...FAST,
+  });
+  try {
+    const started = await manager.start({ mode: "vesc", owner: "o", cockpit: true });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    const hello = await firstFrame(manager, "o");
+    const record = await readFakeSocat(socat);
+    assert.ok(record.port);
+    assert.deepEqual(hello.argv, ["--tcp-port", String(record.port), "--cockpit"]);
+    await manager.stop("o");
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("cockpit availability flows from frames to status", async () => {
+  const renderer = await installFixture("cockpit-frames.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  try {
+    const started = await manager.start({ mode: "simulate", owner: "o" });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    await firstFrame(manager, "o");
+    assert.equal(manager.status("o").cockpitAvailable, true);
+    await manager.stop("o");
+  } finally {
+    await manager.dispose();
+  }
+
+  const plain = await installFixture("frames.mjs");
+  const manager2 = new PreviewManager({ rendererPath: plain, ...FAST });
+  try {
+    const started = await manager2.start({ mode: "simulate", owner: "o" });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    await firstFrame(manager2, "o");
+    assert.equal(manager2.status("o").cockpitAvailable, undefined);
+    await manager2.stop("o");
+  } finally {
+    await manager2.dispose();
   }
 });

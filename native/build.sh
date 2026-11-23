@@ -36,5 +36,5 @@ cd "$build"
   "GENERATED_QRC=$build/renderer.qrc" "GENERATED_VESC=$build/vescinterface.cpp" \
   "GENERATED_CONTROLLER=$build/hostcontroller.cpp" "QT_OVERLAY=${QT_OVERLAY:-}"
 make -j "${VESC_BUILD_JOBS:-2}"
-install -m 755 vesc-dashboard-qt "$local_dir/bin/vesc-dashboard-qt"
-install -m 755 "$root/native/launch.mjs" "$local_dir/bin/vesc-dashboard-renderer"
+install -m 755 paseo-vesc-dashboard-qt "$local_dir/bin/paseo-vesc-dashboard-qt"
+install -m 755 "$root/native/launch.mjs" "$local_dir/bin/paseo-vesc-dashboard-renderer"

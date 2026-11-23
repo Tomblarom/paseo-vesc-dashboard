@@ -66,6 +66,10 @@ export interface DashboardFullscreenModalProps {
   handleDisabled: boolean;
   onHeightChange: (height: number) => void;
   onViewportLayout: (size: ViewportSize) => void;
+  cockpit: boolean;
+  cockpitAvailable: boolean;
+  onToggleCockpit: () => void;
+  toggleDisabled: boolean;
 }
 
 /**
@@ -92,6 +96,10 @@ export function DashboardFullscreenModal({
   handleDisabled,
   onHeightChange,
   onViewportLayout,
+  cockpit,
+  cockpitAvailable,
+  onToggleCockpit,
+  toggleDisabled,
 }: DashboardFullscreenModalProps) {
   const [body, setBody] = useState({ width: 0, height: 0 });
   useEffect(() => (visible ? onWebEscape(onClose) : undefined), [visible, onClose]);
@@ -127,9 +135,26 @@ export function DashboardFullscreenModal({
         justifyContent: "center" as const,
         padding: 16,
       },
+      cockpitFab: {
+        position: "absolute" as const,
+        left: 12,
+        bottom: 12,
+        paddingVertical: 8,
+        paddingHorizontal: 12,
+        borderRadius: 16,
+        backgroundColor: theme.colors.accent,
+        opacity: 0.5,
+      },
+      cockpitFabText: {
+        color: theme.colors.accentForeground,
+        fontWeight: "600" as const,
+        fontSize: 13,
+      },
     }),
     [theme],
   );
+  const showCockpitToggle =
+    interactive && frameSize.width > frameSize.height && cockpitAvailable;
   // Below the Android status bar / safe inset, including edge-to-edge.
   const safeTop = (Platform.OS === "android" ? (StatusBar.currentHeight ?? 0) : 0) + pad;
 
@@ -158,27 +183,41 @@ export function DashboardFullscreenModal({
         </View>
         <View testID="viewport-body-fullscreen" style={{ flex: 1 }} onLayout={onBodyLayout}>
           {imageSource ? (
-            <ViewportFrame theme={theme}>
-              <View style={{ width: "100%", alignItems: "center" }}>
-                <PointerPreviewImage
-                  source={imageSource}
-                  style={imageStyle}
-                  accessibilityLabel="Live dashboard frame"
-                  interactive={interactive}
-                  onPointerEvent={onPointerEvent}
-                  testID="preview-image-fullscreen"
-                />
-                <ViewportHandle
-                  theme={theme}
-                  height={height}
-                  minHeight={minHeight}
-                  maxHeight={maxHeight}
-                  pointsPerPixel={pointsPerPixel}
-                  disabled={handleDisabled}
-                  onChange={onHeightChange}
-                />
-              </View>
-            </ViewportFrame>
+            <View>
+              <ViewportFrame theme={theme}>
+                <View style={{ width: "100%", alignItems: "center" }}>
+                  <PointerPreviewImage
+                    source={imageSource}
+                    style={imageStyle}
+                    accessibilityLabel="Live dashboard frame"
+                    interactive={interactive}
+                    onPointerEvent={onPointerEvent}
+                    testID="preview-image-fullscreen"
+                  />
+                </View>
+                {showCockpitToggle ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={cockpit ? "Show desktop setup" : "Show cockpit"}
+                    testID="cockpit-toggle-fullscreen"
+                    onPress={onToggleCockpit}
+                    disabled={toggleDisabled}
+                    style={styles.cockpitFab}
+                  >
+                    <Text style={styles.cockpitFabText}>{cockpit ? "Setup" : "Cockpit"}</Text>
+                  </Pressable>
+                ) : null}
+              </ViewportFrame>
+              <ViewportHandle
+                theme={theme}
+                height={height}
+                minHeight={minHeight}
+                maxHeight={maxHeight}
+                pointsPerPixel={pointsPerPixel}
+                disabled={handleDisabled}
+                onChange={onHeightChange}
+              />
+            </View>
           ) : (
             <View style={styles.placeholder}>
               <Text style={styles.muted}>No frame yet.</Text>

@@ -5,7 +5,7 @@ import { rendererSettings } from "../shared/settings";
 
 test("resolves the renderer under the explicitly configured checkout", () => {
   const { checkout } = rendererSettings.schema.parse({ checkout: " /tmp/plugin checkout/ " });
-  assert.equal(resolveRendererPath(checkout), "/tmp/plugin checkout/.local/bin/vesc-dashboard-renderer");
+  assert.equal(resolveRendererPath(checkout), "/tmp/plugin checkout/.local/bin/paseo-vesc-dashboard-renderer");
 });
 
 test("requires an absolute host path and reports missing setup", () => {

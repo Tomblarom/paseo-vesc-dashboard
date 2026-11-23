@@ -47,9 +47,13 @@ interface PanelSession {
   run?: string;
   manualHeight?: number;
   basisH?: number;
+  cockpit?: boolean;
 }
 
 const panelSessions = new Map<string, PanelSession>();
+
+/** Minimum row space for dot + status text before the text collapses to the dot. */
+const STATUS_TEXT_MIN_WIDTH = 120;
 
 function newOwnerId(): string {
   let id = "";
@@ -145,8 +149,11 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const [fullscreen, setFullscreen] = useState(false);
   const closeFullscreen = useCallback(() => setFullscreen(false), []);
   const [manualHeight, setManualHeight] = useState<number | undefined>(panel.manualHeight);
+  const [cockpit, setCockpit] = useState(panel.cockpit ?? false);
   const [bodySize, setBodySize] = useState({ width: 0, height: 0 });
   const [modalBody, setModalBody] = useState({ width: 0, height: 0 });
+  const [controlsWidth, setControlsWidth] = useState(0);
+  const [actionsWidth, setActionsWidth] = useState(0);
 
   const callStart = useRpc(previewStart);
   const callStop = useRpc(previewStop);
@@ -186,16 +193,8 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         backgroundColor: theme.colors.surface0,
         paddingHorizontal: pad,
         paddingTop: pad,
-        paddingBottom: 0,
+        paddingBottom: pad,
         gap: layout.compact ? 12 : 16,
-      },
-      card: {
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 12,
-        padding: layout.compact ? 12 : 16,
-        gap: 8,
       },
       row: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
       body: { color: theme.colors.foreground, fontSize: 14 },
@@ -235,6 +234,16 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         fontWeight: "600" as const,
         fontSize: 13,
       },
+      cockpitFab: {
+        position: "absolute" as const,
+        left: 12,
+        bottom: 12,
+        paddingVertical: 8,
+        paddingHorizontal: 12,
+        borderRadius: 16,
+        backgroundColor: theme.colors.accent,
+        opacity: 0.5,
+      },
     }),
     [theme, layout.compact, pad],
   );
@@ -250,17 +259,20 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     [theme],
   );
 
+  // Cheap lease keepalive: unlike frame polling it also runs while the tab
+  // is hidden, so short non-use does not expire the preview on the server.
   const statusQuery = useQuery({
-    queryKey: ["vesc-dashboard", "status", owner],
+    queryKey: ["paseo-vesc-dashboard", "status", owner],
     queryFn: () => callStatus({ owner }),
     refetchInterval: PREVIEW_STATUS_POLL_MS,
+    refetchIntervalInBackground: true,
     retry: 1,
   });
 
   const polledState: PreviewState =
     statusQuery.data?.state ?? (statusQuery.isError ? "error" : "idle");
   const pollingActive = polledState === "starting" || polledState === "running";
-  const frameKey = ["vesc-dashboard", "frame", owner, statusQuery.data?.startedAt];
+  const frameKey = ["paseo-vesc-dashboard", "frame", owner, statusQuery.data?.startedAt];
 
   const framesQuery = useQuery({
     queryKey: frameKey,
@@ -300,23 +312,31 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const pointsPerPixel = measured && fitted.height > 0 ? frameDims.height / fitted.height : 1;
 
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: ["vesc-dashboard"] });
+    void queryClient.invalidateQueries({ queryKey: ["paseo-vesc-dashboard"] });
   };
 
+  // Cockpit is a start parameter: explicit targets commit only on success,
+  // plain starts reuse the panel entry, and a stop resets to desktop.
+  const commitCockpit = (target: boolean | undefined) => {
+    if (target === undefined) return;
+    panel.cockpit = target;
+    setCockpit(target);
+  };
   const startShared = {
     onMutate: () => setNotice(undefined),
-    onSuccess: (data: RpcOutput<typeof previewStart>) => {
+    onSuccess: (data: RpcOutput<typeof previewStart>, target: boolean | undefined) => {
       if (!data.ok) setNotice(data.message);
+      else commitCockpit(target);
     },
     onError: (error: Error) => setNotice(errorText(error)),
     onSettled: refresh,
   };
   const connectVesc = useMutation({
-    mutationFn: () => callStart({ mode: "vesc", owner }),
+    mutationFn: (target?: boolean) => callStart({ mode: "vesc", owner, cockpit: target ?? cockpit }),
     ...startShared,
   });
   const startSimulator = useMutation({
-    mutationFn: () => callStart({ mode: "simulate", owner }),
+    mutationFn: (target?: boolean) => callStart({ mode: "simulate", owner, cockpit: target ?? cockpit }),
     ...startShared,
   });
   const stopPreview = useMutation({
@@ -324,6 +344,10 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     onMutate: () => setNotice(undefined),
     onSuccess: (data) => {
       if (!data.stopped) setNotice(data.message ?? "Stop refused.");
+      else {
+        panel.cockpit = undefined;
+        setCockpit(false);
+      }
     },
     onError: (error) => setNotice(errorText(error)),
     onSettled: refresh,
@@ -341,7 +365,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
       if (!data.accepted) {
         setNotice("Resize refused: the preview run changed.");
       } else {
-        void queryClient.invalidateQueries({ queryKey: ["vesc-dashboard", "frame"] });
+        void queryClient.invalidateQueries({ queryKey: ["paseo-vesc-dashboard", "frame"] });
       }
     },
     onError: (error) => setNotice(errorText(error)),
@@ -456,6 +480,18 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
 
   const busy = connectVesc.isPending || startSimulator.isPending || stopPreview.isPending;
 
+  // Landscape cockpit toggle: only in landscape, only when the served QML
+  // reports platform selection, and only for runs this panel owns. Toggling
+  // restarts the run with the flipped cockpit flag.
+  const showCockpitToggle =
+    interactive && frameDims.width > frameDims.height && statusQuery.data?.cockpitAvailable === true;
+  const toggleCockpit = () => {
+    if (!showCockpitToggle || busy) return;
+    const target = !cockpit;
+    if (mode === "simulate") startSimulator.mutate(target);
+    else if (mode === "vesc") connectVesc.mutate(target);
+  };
+
   const handlePointerEvent = (event: PointerEventInput) => {
     if (!interactive) return;
     pointerSender.push(event);
@@ -475,91 +511,147 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     );
   };
 
+  const onControlsLayout = (event: LayoutChangeEvent) => {
+    setControlsWidth(event.nativeEvent.layout.width);
+  };
+
+  const onActionsLayout = (event: LayoutChangeEvent) => {
+    setActionsWidth(event.nativeEvent.layout.width);
+  };
+
+  const controlsMeasured = controlsWidth > 0 && actionsWidth > 0;
+  const showStatusText =
+    !controlsMeasured || controlsWidth - actionsWidth - 8 >= STATUS_TEXT_MIN_WIDTH;
+
+  // No separate Stop button: while this panel owns the active run, the
+  // button it started with turns into Stop; the other start button stays
+  // disabled. Foreign runs stay locked; after an error both start buttons
+  // are available so a restart replaces the error state.
+  const ownActive = active && !ownedByOther;
+  const stopMode = ownActive && (mode === "vesc" || mode === "simulate") ? mode : undefined;
+  const stopVesc = stopMode === "vesc";
+  const stopSimulator = stopMode === "simulate";
+  const actionButtons = (
+    <>
+      <ActionButton
+        title={stopVesc ? "Stop" : "Connect VESC"}
+        pendingTitle={stopVesc ? "Stopping…" : "Connecting…"}
+        pending={stopVesc ? stopPreview.isPending : connectVesc.isPending}
+        disabled={busy || (!stopVesc && active)}
+        primary
+        colors={buttonColors}
+        onPress={() => (stopVesc ? stopPreview.mutate() : connectVesc.mutate(undefined))}
+        accessibilityLabel={stopVesc ? "Stop VESC preview" : "Connect VESC preview"}
+      />
+      <ActionButton
+        title={stopSimulator ? "Stop" : "Simulator"}
+        pendingTitle={stopSimulator ? "Stopping…" : "Starting…"}
+        pending={stopSimulator ? stopPreview.isPending : startSimulator.isPending}
+        disabled={busy || (!stopSimulator && active)}
+        primary
+        colors={buttonColors}
+        onPress={() => (stopSimulator ? stopPreview.mutate() : startSimulator.mutate(undefined))}
+        accessibilityLabel={stopSimulator ? "Stop simulator preview" : "Start simulator preview"}
+      />
+    </>
+  );
+
   return (
     <>
       <View style={styles.root}>
-        <View style={styles.card}>
+        {layout.compact ? (
           <View style={styles.row}>
             <View
               accessibilityLabel={`Status: ${remoteState}`}
               style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: dotColor }}
             />
-            <Text style={errored ? styles.errorText : styles.body}>{statusLine}</Text>
-          </View>
-          {ownedByOther ? (
-            <Text style={styles.muted}>
-              Owned by another session. Stop is disabled until it releases the preview.
+            <Text style={[errored ? styles.errorText : styles.body, { flexShrink: 1 }]}>
+              {statusLine}
             </Text>
-          ) : null}
-          {notice && !errored ? <Text style={styles.errorText}>{notice}</Text> : null}
-        </View>
-
-        <View style={styles.buttons}>
-          <ActionButton
-            title="Connect VESC"
-            pendingTitle="Connecting…"
-            pending={connectVesc.isPending}
-            disabled={busy || active}
-            primary
-            colors={buttonColors}
-            onPress={() => connectVesc.mutate()}
-            accessibilityLabel="Connect VESC preview"
-          />
-          <ActionButton
-            title="Simulator"
-            pendingTitle="Starting…"
-            pending={startSimulator.isPending}
-            disabled={busy || active}
-            primary
-            colors={buttonColors}
-            onPress={() => startSimulator.mutate()}
-            accessibilityLabel="Start simulator preview"
-          />
-          {active || errored ? (
-            <ActionButton
-              title="Stop"
-              pendingTitle="Stopping…"
-              pending={stopPreview.isPending}
-              disabled={busy || ownedByOther}
-              colors={buttonColors}
-              onPress={() => stopPreview.mutate()}
-              accessibilityLabel="Stop preview"
-            />
-          ) : null}
-        </View>
+          </View>
+        ) : (
+          <View
+            style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+            onLayout={onControlsLayout}
+          >
+            <View
+              style={{
+                flex: 1,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                minWidth: 0,
+              }}
+            >
+              <View
+                accessibilityLabel={`Status: ${remoteState}`}
+                style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: dotColor }}
+              />
+              {showStatusText ? (
+                <Text style={[errored ? styles.errorText : styles.body, { flexShrink: 1 }]}>
+                  {statusLine}
+                </Text>
+              ) : null}
+            </View>
+            <View style={styles.buttons} onLayout={onActionsLayout}>
+              {actionButtons}
+            </View>
+          </View>
+        )}
+        {layout.compact ? <View style={styles.buttons}>{actionButtons}</View> : null}
+        {ownedByOther ? (
+          <Text style={styles.muted}>
+            Owned by another session. Stop is disabled until it releases the preview.
+          </Text>
+        ) : null}
+        {notice && !errored ? <Text style={styles.errorText}>{notice}</Text> : null}
 
         <View testID="viewport-available" style={{ flex: 1 }} onLayout={onBodyLayout}>
           {imageSource ? (
-            <ViewportFrame theme={theme}>
-              <View style={{ width: "100%", alignItems: "center" }}>
-                <PointerPreviewImage
-                  source={imageSource}
-                  style={imageStyle}
-                  accessibilityLabel="Live dashboard frame"
-                  interactive={interactive}
-                  onPointerEvent={handlePointerEvent}
-                  testID="preview-image"
-                />
-                <ViewportHandle
-                  theme={theme}
-                  height={desired.height}
-                  minHeight={PREVIEW_MIN_VIEWPORT}
-                  maxHeight={Math.max(PREVIEW_MIN_VIEWPORT, maxHeight)}
-                  pointsPerPixel={pointsPerPixel}
-                  disabled={!interactive}
-                  onChange={updateManualHeight}
-                />
-              </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Open full screen preview"
-                testID="fullscreen-open"
-                onPress={() => setFullscreen(true)}
-                style={styles.fullscreenFab}
-              >
-                <Text style={styles.fullscreenFabText}>Full</Text>
-              </Pressable>
-            </ViewportFrame>
+            <View>
+              <ViewportFrame theme={theme}>
+                <View style={{ width: "100%", alignItems: "center" }}>
+                  <PointerPreviewImage
+                    source={imageSource}
+                    style={imageStyle}
+                    accessibilityLabel="Live dashboard frame"
+                    interactive={interactive}
+                    onPointerEvent={handlePointerEvent}
+                    testID="preview-image"
+                  />
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Open full screen preview"
+                  testID="fullscreen-open"
+                  onPress={() => setFullscreen(true)}
+                  style={styles.fullscreenFab}
+                >
+                  <Text style={styles.fullscreenFabText}>Full</Text>
+                </Pressable>
+                {showCockpitToggle ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={cockpit ? "Show desktop setup" : "Show cockpit"}
+                    testID="cockpit-toggle"
+                    onPress={toggleCockpit}
+                    disabled={busy}
+                    style={styles.cockpitFab}
+                  >
+                    <Text style={styles.fullscreenFabText}>{cockpit ? "Setup" : "Cockpit"}</Text>
+                  </Pressable>
+                ) : null}
+              </ViewportFrame>
+              <ViewportHandle
+                theme={theme}
+                height={desired.height}
+                minHeight={PREVIEW_MIN_VIEWPORT}
+                maxHeight={Math.max(PREVIEW_MIN_VIEWPORT, maxHeight)}
+                pointsPerPixel={pointsPerPixel}
+                disabled={!interactive}
+                onChange={updateManualHeight}
+              />
+            </View>
           ) : (
             <View style={styles.previewPlaceholder}>
               <Text style={errored ? styles.errorText : styles.muted}>{placeholderLine}</Text>
@@ -583,6 +675,10 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         handleDisabled={!interactive}
         onHeightChange={updateManualHeight}
         onViewportLayout={onViewportLayout}
+        cockpit={cockpit}
+        cockpitAvailable={statusQuery.data?.cockpitAvailable === true}
+        onToggleCockpit={toggleCockpit}
+        toggleDisabled={busy}
       />
     </>
   );

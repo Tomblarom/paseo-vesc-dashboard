@@ -21,11 +21,13 @@ function clampHeight(value: number, min: number, max: number): number {
 }
 
 /**
- * Small drag handle centered over the lower edge of the QML image, moved
- * vertically to change only the real Qt viewport height (width always
- * follows the measured panel). PanResponder keeps native scrolling from
- * taking over the drag on Android. The positioning wrapper is box-none so
- * QML controls beside the grip keep receiving touches.
+ * Small drag handle centered ON the lower edge of the QML image (overlapping
+ * it), moved vertically to change only the real Qt viewport height (width
+ * always follows the measured panel). Place it as a sibling AFTER the
+ * clipped ViewportFrame inside a wrapper hugging the image: with bottom -22
+ * its center lands exactly on the image edge. PanResponder keeps native
+ * scrolling from taking over the drag on Android. The positioning wrapper
+ * is box-none so QML controls beside the grip keep receiving touches.
  */
 export function ViewportHandle({
   theme,
@@ -61,7 +63,7 @@ export function ViewportHandle({
         position: "absolute",
         left: 0,
         right: 0,
-        bottom: 0,
+        bottom: -VIEWPORT_HANDLE_HEIGHT / 2,
         height: VIEWPORT_HANDLE_HEIGHT,
         alignItems: "center",
         justifyContent: "center",
@@ -85,7 +87,7 @@ export function ViewportHandle({
             width: 120,
             height: VIEWPORT_HANDLE_HEIGHT,
             alignItems: "center",
-            justifyContent: "flex-end",
+            justifyContent: "center",
             opacity: disabled ? 0.5 : 1,
           },
           Platform.OS === "web" ? ({ touchAction: "none" } as ViewStyle) : undefined,

@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fullscreenPlaceholder } from "../client/preview-status";
+
 import {
   clampViewportHeight,
   clampViewportWidth,
@@ -8,6 +10,13 @@ import {
   frameInterior,
   maxViewportHeight,
 } from "../client/viewport";
+
+test("fullscreen reports startup and renderer failures rather than hiding them", () => {
+  assert.equal(fullscreenPlaceholder("starting", "Starting VESC…"), "Starting VESC…");
+  assert.equal(fullscreenPlaceholder("error", "TCP connection closed"), "TCP connection closed");
+  assert.equal(fullscreenPlaceholder("running", "Live — VESC"), "Waiting for the first frame…");
+  assert.equal(fullscreenPlaceholder("idle", "Idle — no preview running."), "Preview stopped.");
+});
 
 test("measured widths clamp into the side bounds", () => {
   assert.equal(clampViewportWidth(500), 500);

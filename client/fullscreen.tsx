@@ -56,9 +56,12 @@ export interface DashboardFullscreenModalProps {
   theme: PluginTheme;
   compact: boolean;
   imageSource: { uri: string } | undefined;
+  placeholder: string;
+  placeholderError: boolean;
   previewStyle: ViewStyle;
   frameSize: ViewportSize;
   interactive: boolean;
+  textInputFocused: boolean;
   onInputEvent: (event: PreviewInputEvent) => void;
   height: number;
   minHeight: number;
@@ -86,9 +89,12 @@ export function DashboardFullscreenModal({
   theme,
   compact,
   imageSource,
+  placeholder,
+  placeholderError,
   previewStyle,
   frameSize,
   interactive,
+  textInputFocused,
   onInputEvent,
   height,
   minHeight,
@@ -102,7 +108,7 @@ export function DashboardFullscreenModal({
   toggleDisabled,
 }: DashboardFullscreenModalProps) {
   const [body, setBody] = useState({ width: 0, height: 0 });
-  useEffect(() => (visible ? onWebEscape(onClose) : undefined), [visible, onClose]);
+  useEffect(() => (visible ? onWebEscape(Platform.OS === "web", onClose) : undefined), [visible, onClose]);
   const onBodyLayout = (event: LayoutChangeEvent) => {
     const width = Math.round(event.nativeEvent.layout.width);
     const height = Math.round(event.nativeEvent.layout.height);
@@ -190,7 +196,8 @@ export function DashboardFullscreenModal({
                     source={imageSource}
                     style={imageStyle}
                     accessibilityLabel="Live dashboard frame"
-                    interactive={interactive}
+                    interactive={interactive && visible}
+                    textInputFocused={textInputFocused}
                     onInputEvent={onInputEvent}
                     testID="preview-image-fullscreen"
                   />
@@ -220,7 +227,9 @@ export function DashboardFullscreenModal({
             </View>
           ) : (
             <View style={styles.placeholder}>
-              <Text style={styles.muted}>No frame yet.</Text>
+              <Text style={placeholderError ? { color: theme.colors.statusDanger, fontSize: 13 } : styles.muted}>
+                {placeholder}
+              </Text>
             </View>
           )}
         </View>

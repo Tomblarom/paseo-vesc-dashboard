@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Image,
   Platform,
+  TextInput,
   View,
   type GestureResponderEvent,
   type ImageSourcePropType,
@@ -13,13 +14,16 @@ import {
   type PointerPhase,
   type PreviewInputEvent,
 } from "./pointer";
-import { focusWebPreview, onWebPreviewKey } from "./web";
+import { mountWebPreviewInput, type WebPreviewInput } from "./web";
+import { sendPreviewText } from "./text-input";
+import { previewKeyboardKeySchema } from "../shared/preview";
 
 interface PointerPreviewImageProps {
   source: ImageSourcePropType;
   style?: ViewStyle;
   accessibilityLabel: string;
   interactive: boolean;
+  textInputFocused: boolean;
   onInputEvent: (event: PreviewInputEvent) => void;
   testID?: string;
 }
@@ -36,20 +40,40 @@ export function PointerPreviewImage({
   style,
   accessibilityLabel,
   interactive,
+  textInputFocused,
   onInputEvent,
   testID,
 }: PointerPreviewImageProps) {
   const [layout, setLayout] = useState({ width: 0, height: 0 });
   const trackingRef = useRef(false);
   const viewRef = useRef<View>(null);
+  const webInputRef = useRef<WebPreviewInput | undefined>(undefined);
+  const [selected, setSelected] = useState(false);
+  const nativeInputRef = useRef<TextInput>(null);
   const lastPointRef = useRef({ x: 0.5, y: 0.5 });
   const liveRef = useRef({ interactive, onInputEvent });
   liveRef.current = { interactive, onInputEvent };
 
   useEffect(() => {
-    if (!interactive) trackingRef.current = false;
-    if (interactive) return onWebPreviewKey(viewRef.current, (event) => liveRef.current.onInputEvent(event));
+    if (!interactive) {
+      trackingRef.current = false;
+      setSelected(false);
+      return;
+    }
+    const bridge = mountWebPreviewInput(
+      Platform.OS === "web",
+      viewRef.current,
+      (event) => liveRef.current.onInputEvent(event),
+    );
+    webInputRef.current = bridge;
+    return () => {
+      bridge?.remove();
+      webInputRef.current = undefined;
+    };
   }, [interactive]);
+  // A click can switch between two editable items without changing the
+  // focus flag. Run after every rendered frame to re-arm the browser input.
+  useEffect(() => webInputRef.current?.update(textInputFocused));
 
   const pointFor = (event: GestureResponderEvent) => {
     const { locationX, locationY } = event.nativeEvent;
@@ -87,7 +111,7 @@ export function PointerPreviewImage({
       onMoveShouldSetResponder={() => liveRef.current.interactive}
       onResponderGrant={(event) => {
         if (!liveRef.current.interactive) return;
-        focusWebPreview(viewRef.current);
+        if (Platform.OS !== "web") setSelected(true);
         trackingRef.current = true;
         emit("press", event);
       }}
@@ -99,6 +123,7 @@ export function PointerPreviewImage({
         if (!trackingRef.current) return;
         trackingRef.current = false;
         emit("release", event);
+        webInputRef.current?.select();
       }}
       onResponderTerminate={(event) => {
         if (!trackingRef.current) return;
@@ -120,6 +145,26 @@ export function PointerPreviewImage({
         fadeDuration={0}
         accessibilityLabel={accessibilityLabel}
       />
+      {Platform.OS !== "web" && interactive && textInputFocused && selected ? (
+        <TextInput
+          ref={nativeInputRef}
+          autoFocus
+          autoCorrect={false}
+          autoCapitalize="none"
+          blurOnSubmit={false}
+          accessibilityLabel="Dashboard text input"
+          style={{ position: "absolute", width: 1, height: 1, opacity: 0 }}
+          onChangeText={(text) => {
+            sendPreviewText(text, onInputEvent);
+            nativeInputRef.current?.clear();
+          }}
+          onKeyPress={({ nativeEvent }) => {
+            if (nativeEvent.key.length === 1) return;
+            const key = previewKeyboardKeySchema.safeParse(nativeEvent.key);
+            if (key.success) onInputEvent({ phase: "key", key: key.data });
+          }}
+        />
+      ) : null}
     </View>
   );
 }

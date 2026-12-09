@@ -25,6 +25,7 @@ import {
 import { DashboardFullscreenModal } from "./fullscreen";
 import { PointerPreviewImage } from "./pointer-image";
 import { usePreviewPointerSender, type PreviewInputEvent } from "./pointer";
+import { fullscreenPlaceholder } from "./preview-status";
 import { ViewportFrame } from "./viewport-frame";
 import { ViewportHandle } from "./viewport-handle";
 import {
@@ -380,6 +381,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const errored = remoteState === "error";
   const ownerOfRecord = statusQuery.data?.owner;
   const mode = statusQuery.data?.mode;
+  const textInputFocused = mode !== "demo" && frame?.textInputFocused === true;
   const ownedByOther = active && ownerOfRecord !== owner;
   const stopDemo = active && mode === "demo";
   const remoteError =
@@ -628,7 +630,8 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
                     source={imageSource}
                     style={imageStyle}
                     accessibilityLabel="Live dashboard frame"
-                    interactive={interactive}
+                    interactive={interactive && !fullscreen}
+                    textInputFocused={textInputFocused}
                     onInputEvent={handleInputEvent}
                     testID="preview-image"
                   />
@@ -678,9 +681,12 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         theme={theme}
         compact={layout.compact}
         imageSource={imageSource}
+        placeholder={fullscreenPlaceholder(remoteState, statusLine)}
+        placeholderError={errored}
         previewStyle={previewStyle}
         frameSize={frameDims}
         interactive={interactive}
+        textInputFocused={textInputFocused}
         onInputEvent={handleInputEvent}
         height={desired.height}
         minHeight={PREVIEW_MIN_VIEWPORT}

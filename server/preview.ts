@@ -76,6 +76,7 @@ interface ActiveSession {
   leaseUntil?: number;
   state: Exclude<PreviewState, "idle" | "error">;
   lastJpeg?: string;
+  textInputFocused?: boolean;
   viewport?: { width: number; height: number };
   lastFrameAt?: string;
   tmpHome: string;
@@ -317,11 +318,17 @@ export class PreviewManager {
       seq: this.seq,
       ...(fresh && current.lastJpeg !== undefined ? { jpeg: current.lastJpeg } : {}),
       ...current.viewport,
+      ...(owner === current.owner && current.mode !== "demo" &&
+        current.textInputFocused !== undefined ? { textInputFocused: current.textInputFocused } : {}),
       fresh,
     };
   }
 
   pointer({ owner, startedAt, events }: RpcInput<typeof previewPointer>) {
+    if (this.session?.mode === "demo") {
+      events = events.filter((event) => "x" in event);
+      if (events.length === 0) return { accepted: false };
+    }
     return this.control(owner, startedAt, { type: "pointer", events });
   }
 
@@ -377,15 +384,21 @@ export class PreviewManager {
   private scheduleLease(session: ActiveSession): void {
     if (session.leaseUntil === undefined) return;
     if (session.leaseTimer) clearTimeout(session.leaseTimer);
-    session.leaseTimer = this.later(this.leaseMs, () => {
+    const leaseUntil = session.leaseUntil;
+    session.leaseTimer = this.later(leaseUntil - this.now(), () => {
       void this.enqueue(async () => {
-        if (this.session === session && !this.leaseAlive(session)) {
-          this.lastError = {
-            message: "Preview stopped: the client lease expired.",
-            at: this.isoNow(),
-          };
-          await this.shutdownDetached(session, "lease expired");
+        if (this.session !== session) return;
+        // Timers may fire slightly before the deadline; re-arm instead of
+        // leaving a live-looking lease without any pending expiry check.
+        if (this.leaseAlive(session)) {
+          this.scheduleLease(session);
+          return;
         }
+        this.lastError = {
+          message: "Preview stopped: the client lease expired.",
+          at: this.isoNow(),
+        };
+        await this.shutdownDetached(session, "lease expired");
       });
     });
   }
@@ -454,6 +467,8 @@ export class PreviewManager {
         width * height <= PREVIEW_MAX_VIEWPORT_PIXELS ? { width, height } : undefined;
       const { cockpit } = event as { cockpit?: unknown };
       if (typeof cockpit === "boolean") session.cockpitAvailable = cockpit;
+      const { textInputFocused } = event as { textInputFocused?: unknown };
+      session.textInputFocused = typeof textInputFocused === "boolean" ? textInputFocused : undefined;
       session.lastFrameAt = this.isoNow();
       if (session.state === "starting") {
         session.state = "running";

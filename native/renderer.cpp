@@ -10,6 +10,7 @@
 #include <QCommandLineParser>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QInputMethodEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -53,10 +54,17 @@ QByteArray encodeFrame(const QImage &image) {
 
 class PreviewControls {
 public:
-    PreviewControls(QQuickWindow &window, const HostController &host)
-        : window(window), host(host), reader(ControlDescriptor, QSocketNotifier::Read) {
+    PreviewControls(QQuickWindow &window, const HostController &host, bool keyboardEnabled)
+        : window(window), host(host), keyboardEnabled(keyboardEnabled),
+          reader(ControlDescriptor, QSocketNotifier::Read) {
         clock.start();
         QObject::connect(&reader, &QSocketNotifier::activated, &reader, [this] { readControls(); });
+    }
+
+    bool textInputFocused() const {
+        const auto *focus = window.activeFocusItem();
+        return keyboardEnabled && !host.inputLocked() && focus &&
+               focus->flags().testFlag(QQuickItem::ItemAcceptsInputMethod);
     }
 
 private:
@@ -96,22 +104,30 @@ private:
             if (events.size() > 12) return;
             for (const auto &value : events) {
                 const auto input = value.toObject();
-                if (input.value("phase") == "key") keyboard(input);
+                const auto phase = input.value("phase");
+                if (phase == "key") keyboard(input);
+                else if (phase == "text") commitText(input.value("text").toString());
                 else pointer(input);
             }
         }
     }
 
-    void keyboard(const QJsonObject &event) {
-        const auto *focus = window.activeFocusItem();
-        if (!focus || !focus->flags().testFlag(QQuickItem::ItemAcceptsInputMethod)) return;
+    void commitText(const QString &text) {
+        if (text.isEmpty() || !textInputFocused()) return;
+        QInputMethodEvent event;
+        event.setCommitString(text);
+        QCoreApplication::sendEvent(&window, &event);
+    }
 
+    void keyboard(const QJsonObject &event) {
         static const QHash<QString, Qt::Key> editingKeys{
             {"Backspace", Qt::Key_Backspace}, {"Delete", Qt::Key_Delete}, {"Enter", Qt::Key_Return},
             {"ArrowLeft", Qt::Key_Left}, {"ArrowRight", Qt::Key_Right}, {"ArrowUp", Qt::Key_Up},
             {"ArrowDown", Qt::Key_Down}, {"Home", Qt::Key_Home}, {"End", Qt::Key_End},
+            {"Tab", Qt::Key_Tab},
         };
         const auto input = event.value("key").toString();
+        if (!keyboardEnabled || (input != "Tab" && !textInputFocused())) return;
         auto modifiers = event.value("shift").toBool() ? Qt::ShiftModifier : Qt::NoModifier;
         auto key = editingKeys.value(input, Qt::Key_unknown);
         QString text;
@@ -123,6 +139,8 @@ private:
             key = static_cast<Qt::Key>(input.at(0).unicode());
             modifiers = Qt::NoModifier;
             text = input;
+        } else if (key == Qt::Key_Tab && modifiers == Qt::ShiftModifier) {
+            key = Qt::Key_Backtab;
         } else if (key == Qt::Key_unknown) {
             return;
         }
@@ -169,6 +187,7 @@ private:
 
     QQuickWindow &window;
     const HostController &host;
+    const bool keyboardEnabled;
     QSocketNotifier reader;
     QElapsedTimer clock;
     QByteArray pending;
@@ -426,7 +445,7 @@ int main(int argc, char **argv) {
     HostController host(true); // Direct numeric loopback only, with no discovery.
     host.setPreferences(&preferences);
     host.attachContainer(window.contentItem());
-    PreviewControls controls(window, host);
+    PreviewControls controls(window, host, !demo);
 
     if (demo && external) {
         qputenv("VESC_PREVIEW_DEMO_DOWNLOAD", "1");
@@ -450,6 +469,7 @@ int main(int argc, char **argv) {
     using Grab = QSharedPointer<QQuickItemGrabResult>;
     Grab pendingGrab;
     QByteArray previousFrame;
+    bool previousTextInputFocused = false;
     QTimer capture;
     capture.setInterval(100);
     QObject::connect(&capture, &QTimer::timeout, &app, [&] {
@@ -461,11 +481,13 @@ int main(int argc, char **argv) {
             const auto grab = std::exchange(pendingGrab, Grab{});
             if (host.stage() != "ready" || grab->image().isNull()) return;
             const auto jpeg = encodeFrame(grab->image());
-            if (jpeg.isEmpty() || previousFrame == jpeg) return;
+            const auto textInputFocused = controls.textInputFocused();
+            if (jpeg.isEmpty() || (previousFrame == jpeg && previousTextInputFocused == textInputFocused)) return;
             previousFrame = jpeg;
+            previousTextInputFocused = textInputFocused;
             sendEvent(output, {{"type", "frame"}, {"jpeg", QString::fromLatin1(jpeg.toBase64())},
                                {"width", grab->image().width()}, {"height", grab->image().height()},
-                               {"cockpit", g_previewCockpitAvailable}});
+                               {"cockpit", g_previewCockpitAvailable}, {"textInputFocused", textInputFocused}});
         });
     });
 

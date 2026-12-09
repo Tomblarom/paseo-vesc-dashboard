@@ -5,7 +5,7 @@ import { previewPointer } from "../shared/preview";
 export type PreviewPointerInput = RpcInput<typeof previewPointer>;
 export type PreviewPointerOutput = RpcOutput<typeof previewPointer>;
 export type PreviewInputEvent = PreviewPointerInput["events"][number];
-export type PointerEventInput = Exclude<PreviewInputEvent, { phase: "key" }>;
+export type PointerEventInput = Extract<PreviewInputEvent, { x: number }>;
 export type PointerPhase = PointerEventInput["phase"];
 
 /** Mirrors the shared max(12) events per pointer RPC. */
@@ -63,7 +63,7 @@ export function trimPendingPointerEvents(
     const keptMoves = new Set(moveBudget > 0 ? moves.slice(-moveBudget) : []);
     return events.filter((event) => event.phase !== "move" || keptMoves.has(event));
   }
-  const pointers = events.filter((event) => event.phase !== "key");
+  const pointers = events.filter((event) => "x" in event);
   if (pointers.length !== events.length) return trimPendingPointerEvents(pointers, maxEvents);
   const head = pointers.slice(0, maxEvents);
   let lastIdle = -1;

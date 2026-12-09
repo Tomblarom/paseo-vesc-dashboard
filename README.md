@@ -11,15 +11,18 @@ The renderer downloads App QML, or Hardware QML when App QML is absent, from a
 direct VESC target and loads it into Qt on the Paseo host. Tap, click or drag
 inside the live image to operate the loaded QML. The floating **Full** button
 opens the same session full screen. Close it with **Close**, Android Back or Web
-Escape. In Paseo desktop and web, click a numeric field in the preview and type
-with the keyboard. Ctrl+A or Command+A selects the field contents, and Enter
-lets the QML form finish editing. Keyboard shortcuts outside the preview stay
+Escape. In Paseo desktop and web, click a numeric or text field in the preview
+and type with the keyboard, including Unicode text; Tab and Shift+Tab move
+between fields. Ctrl+A or Command+A selects the field contents, and Enter
+lets the QML form finish editing. The demo accepts clicks only. Keyboard shortcuts outside the preview stay
 with Paseo. The viewport fills the visible panel height when the preview starts and
 when the available height changes. Drag the grip on the lower edge to adjust
 the Qt viewport height in either view. Its width follows the space in Paseo.
 In landscape, a floating **Cockpit** button switches a platform-selecting
 dashboard to the mobile driving view; **Setup** switches back to the desktop
-configuration. Portrait views are unaffected.
+configuration. Portrait views are unaffected. Switching restarts the renderer;
+the full screen view shows its starting state or renderer error until the
+first frame arrives.
 
 The native transport permits identity, discovery, QML and telemetry requests,
 the known legacy E-Bike UI reads, and the E-Bike settings protocol. A dashboard

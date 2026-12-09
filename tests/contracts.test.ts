@@ -9,6 +9,7 @@ import {
   previewStop,
 } from "../shared/preview";
 import { rendererSettings } from "../shared/settings";
+import { sendPreviewText } from "../client/text-input";
 
 test("preview input accepts ordered pointer and editing keys and rejects arbitrary keys", () => {
   const events = [
@@ -18,11 +19,27 @@ test("preview input accepts ordered pointer and editing keys and rejects arbitra
     { phase: "key", key: "-" },
     { phase: "key", key: "1" },
     { phase: "key", key: "Enter" },
+    { phase: "text", text: "Stufe Grün 👍" },
+    { phase: "key", key: "Tab", shift: true },
   ];
   const input = { owner: "panel-1", startedAt: "run", events };
   assert.deepEqual(previewPointer.input.parse(input), input);
-  for (const key of ["a", "Escape", "Tab", "Control", "42", "SelectAll\n"]) {
+  for (const key of ["a", "Escape", "Control", "42", "SelectAll\n"]) {
     assert.equal(previewPointer.input.safeParse({ ...input, events: [{ phase: "key", key }] }).success, false);
+  }
+});
+
+test("committed text preserves Unicode and spaces across control chunks", () => {
+  const text = "ä".repeat(63) + "👍 Grün";
+  const events: { phase: "text"; text: string }[] = [];
+  sendPreviewText(text + "\0", (event) => events.push(event));
+  assert.deepEqual(events.map((event) => event.text), ["ä".repeat(63), "👍 Grün"]);
+  const input = { owner: "panel-1", startedAt: "run", events };
+  assert.deepEqual(previewPointer.input.parse(input), input);
+  for (const invalid of ["", "a\0b", "a".repeat(65), "\ud800"]) {
+    assert.equal(previewPointer.input.safeParse({
+      ...input, events: [{ phase: "text", text: invalid }],
+    }).success, false);
   }
 });
 

@@ -21,6 +21,7 @@ import {
   previewStart,
   previewStatus,
   previewStop,
+  type PreviewMode,
   type PreviewState,
 } from "../shared/preview";
 
@@ -65,14 +66,14 @@ export interface PreviewManagerOptions {
 
 interface ActiveSession {
   owner: string;
-  mode: "simulate" | "tcp" | "vesc";
+  mode: PreviewMode;
   port?: number;
   cockpit: boolean;
   cockpitAvailable?: boolean;
   bridge?: VescBridge;
   child: ChildProcessWithoutNullStreams;
   startedAt: string;
-  leaseUntil: number;
+  leaseUntil?: number;
   state: Exclude<PreviewState, "idle" | "error">;
   lastJpeg?: string;
   viewport?: { width: number; height: number };
@@ -87,8 +88,8 @@ interface ActiveSession {
 
 /**
  * Owns the single renderer child process. At most one preview runs at a time;
- * the starter holds it under an owner id plus a polling-refreshed lease, and
- * shutdown always closes stdin first (graceful exit) with bounded
+ * VESC and Simulator are held under a polling-refreshed lease. Demo runs
+ * until explicitly stopped, independently of polling. Shutdown always closes stdin first with bounded
  * SIGTERM/SIGKILL escalation. The plugin itself never opens a network
  * listener: TCP belongs to the renderer child on loopback only.
  */
@@ -132,18 +133,20 @@ export class PreviewManager {
         return this.startFailed("unavailable", "Invalid TCP port.", "idle");
       }
       const current = this.session;
+      let demoFromDevice = false;
       if (current) {
         if (this.leaseAlive(current)) {
           if (current.owner === input.owner && sameParams(current, input)) {
             return this.startOk(current);
           }
-          if (current.owner !== input.owner) {
+          if (current.owner !== input.owner || current.mode === "demo") {
             return this.startFailed(
               "busy",
-              "Another session already runs this preview.",
+              current.mode === "demo" ? "Stop the demo to start another preview." : "Another session already runs this preview.",
               current.state,
             );
           }
+          demoFromDevice = input.mode === "demo" && current.mode === "vesc";
           await this.shutdownDetached(current, "restarting with new settings");
         } else {
           await this.shutdownDetached(current, "previous lease expired");
@@ -168,7 +171,7 @@ export class PreviewManager {
       const tmpHome = await mkdtemp(join(tmpdir(), "paseo-vesc-dashboard-"));
       let transport: { args: string[]; qmlFile?: string; bridge?: VescBridge };
       try {
-        transport = await this.resolveTransport(input, tmpHome);
+        transport = await this.resolveTransport(input, tmpHome, demoFromDevice);
       } catch (error) {
         await this.removeTempHome(tmpHome);
         const message = cleanMessage(
@@ -204,7 +207,7 @@ export class PreviewManager {
         bridge: transport.bridge,
         child,
         startedAt,
-        leaseUntil: this.now() + this.leaseMs,
+        leaseUntil: input.mode === "demo" ? undefined : this.now() + this.leaseMs,
         state: "starting",
         tmpHome,
         buffer: "",
@@ -246,7 +249,7 @@ export class PreviewManager {
     });
   }
 
-  stop(owner: string): Promise<PreviewStopOutput> {
+  stop(owner: string, demo = false): Promise<PreviewStopOutput> {
     return this.enqueue(async () => {
       await this.reaping;
       const current = this.session;
@@ -257,7 +260,17 @@ export class PreviewManager {
         }
         return { stopped: false, state: "idle" as const };
       }
-      if (current.owner !== owner && this.leaseAlive(current)) {
+      // The host-wide demo has no lease. Its explicit toggle works even
+      // after a full app reload creates a new panel owner.
+      if (demo !== (current.mode === "demo")) {
+        return {
+          stopped: false,
+          reason: "busy" as const,
+          message: "The preview mode changed. Use its active Stop button.",
+          state: current.state,
+        };
+      }
+      if (!demo && current.owner !== owner && this.leaseAlive(current)) {
         return {
           stopped: false,
           reason: "busy" as const,
@@ -351,17 +364,18 @@ export class PreviewManager {
   }
 
   private leaseAlive(session: ActiveSession): boolean {
-    return this.now() < session.leaseUntil;
+    return session.leaseUntil === undefined || this.now() < session.leaseUntil;
   }
 
   private refreshLease(owner?: string): void {
     const current = this.session;
-    if (!current || owner === undefined || owner !== current.owner) return;
+    if (!current || current.leaseUntil === undefined || owner !== current.owner) return;
     current.leaseUntil = this.now() + this.leaseMs;
     this.scheduleLease(current);
   }
 
   private scheduleLease(session: ActiveSession): void {
+    if (session.leaseUntil === undefined) return;
     if (session.leaseTimer) clearTimeout(session.leaseTimer);
     session.leaseTimer = this.later(this.leaseMs, () => {
       void this.enqueue(async () => {
@@ -511,17 +525,21 @@ export class PreviewManager {
    * Resolve the backend source for a start: host settings are re-read every
    * time, so device and checkout changes take effect on the next start. VESC
    * mode brings up a supervised loopback bridge to the host-configured
-   * character device; simulate mode resolves the dashboard QML (or keeps the
-   * built-in Qt resource path); legacy TCP passes its port straight through.
+   * character device. Demo uses that bridge only to download QML when started
+   * from VESC. Otherwise Demo and Simulator resolve the QML checkout or use
+   * the built-in dashboard. Legacy TCP passes its port straight through.
    */
   private async resolveTransport(
     input: PreviewStartInput,
     tmpHome: string,
+    demoFromDevice: boolean,
   ): Promise<{ args: string[]; qmlFile?: string; bridge?: VescBridge }> {
     if (input.mode === "tcp") return { args: ["--tcp-port", String(input.port)] };
-    const cockpitArgs = input.cockpit ?? false ? ["--cockpit"] : [];
+    const flags = [];
+    if (input.mode === "demo") flags.push("--demo");
+    if (input.cockpit) flags.push("--cockpit");
     const settings = await this.readTransportSettings();
-    if (input.mode === "vesc") {
+    if (input.mode === "vesc" || demoFromDevice) {
       const bridge = await startVescBridge({
         device: settings.vescDevice,
         tmpHome,
@@ -531,14 +549,16 @@ export class PreviewManager {
         killMs: this.killMs,
         onUnexpectedExit: (message) => {
           const current = this.session;
-          if (current?.bridge === bridge) this.failSession(current, message);
+          // A device demo deliberately closes USB before its first frame.
+          // The renderer reports any download failure through its own channel.
+          if (current?.bridge === bridge && current.mode !== "demo") this.failSession(current, message);
         },
       });
-      return { args: ["--tcp-port", String(bridge.port), ...cockpitArgs], bridge };
+      return { args: ["--tcp-port", String(bridge.port), ...flags], bridge };
     }
     const qml = await resolveSimulationQml(settings.simulationCheckout);
     if (!qml.ok) throw new Error(qml.message);
-    return { args: ["--simulate", ...cockpitArgs], qmlFile: qml.path };
+    return { args: ["--simulate", ...flags], qmlFile: qml.path };
   }
 
   private detach(session: ActiveSession): void {
@@ -645,7 +665,7 @@ export class PreviewManager {
       ...(session.port === undefined ? {} : { port: session.port }),
       owner: session.owner,
       startedAt: session.startedAt,
-      leaseUntil: new Date(session.leaseUntil).toISOString(),
+      ...(session.leaseUntil === undefined ? {} : { leaseUntil: new Date(session.leaseUntil).toISOString() }),
     };
   }
 

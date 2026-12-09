@@ -4,6 +4,6 @@ include($$HOST_SOURCE/host.pro)
 
 TARGET = paseo-vesc-dashboard-qt
 INCLUDEPATH += $$PWD
-HEADERS += $$PWD/settings-request.h
+HEADERS += $$PWD/demo-ride.h $$PWD/settings-request.h
 SOURCES -= $$HOST_SOURCE/src/main.cpp $$HOST_SOURCE/src/hostcontroller.cpp
 SOURCES += $$PWD/renderer.cpp $$GENERATED_CONTROLLER

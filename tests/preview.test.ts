@@ -65,6 +65,40 @@ test("simulate start streams frames with the contracted argv", async () => {
   }
 });
 
+test("demo uses the simulator QML and keeps running until an explicit demo stop", async () => {
+  const renderer = await installFixture("frames.mjs");
+  const checkout = dirname(renderer);
+  const qmlPath = join(checkout, "ebike.qml");
+  await writeFile(qmlPath, "import QtQuick 2.15\nItem {}\n");
+  let now = Date.now();
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    readTransportSettings: async () => ({ simulationCheckout: checkout, vescDevice: "/missing-device" }),
+    ...FAST,
+    leaseMs: 100,
+    now: () => now,
+  });
+  try {
+    const started = await manager.start({ mode: "demo", owner: "o", cockpit: true });
+    assert.ok(started.ok);
+    assert.equal(started.leaseUntil, undefined);
+    const hello = await firstFrame(manager, "o");
+    assert.deepEqual(hello.argv, ["--simulate", "--demo", "--cockpit"]);
+    assert.equal(hello.env.VESC_PREVIEW_QML_FILE, await realpath(qmlPath));
+
+    now += 60_000;
+    const replacement = await manager.start({ mode: "simulate", owner: "o" });
+    assert.ok(!replacement.ok && replacement.reason === "busy");
+    assert.equal((await manager.stop("o")).stopped, false);
+    assert.equal(manager.status().state, "running");
+    assert.equal((await manager.stop("new-panel-owner", true)).stopped, true);
+    assert.equal(manager.status().state, "idle");
+    await waitFor(() => !pidAlive(hello.pid), 5000, "demo renderer exit");
+  } finally {
+    await manager.dispose();
+  }
+});
+
 test("tcp start passes the port through", async () => {
   const renderer = await installFixture("frames.mjs");
   const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
@@ -366,6 +400,40 @@ test("vesc start bridges the host device to the renderer", async () => {
     assert.equal(manager.status().state, "idle");
     await waitFor(() => !pidAlive(hello.pid), 5000, "renderer reap");
     assert.equal(await portOpen(record.port), false);
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("switching an owned VESC preview to demo replaces the old bridge and tolerates download disconnect", async () => {
+  const socat = await installFixture("fake-socat.mjs");
+  const renderer = await installFixture("frames.mjs");
+  const manager = new PreviewManager({
+    rendererPath: renderer,
+    socatPath: socat,
+    readTransportSettings: async () => vescSettings("/dev/null"),
+    ...FAST,
+  });
+  try {
+    assert.ok((await manager.start({ mode: "vesc", owner: "o" })).ok);
+    const previous = await readFakeSocat(socat);
+    const previousFrame = await firstFrame(manager, "o");
+    assert.ok(previous.pid);
+    const started = await manager.start({ mode: "demo", owner: "o" });
+    assert.ok(started.ok);
+    assert.equal(pidAlive(previous.pid), false);
+    assert.equal(pidAlive(previousFrame.pid), false);
+
+    const download = await readFakeSocat(socat);
+    const { pid: downloadPid, port: downloadPort } = download;
+    assert.ok(downloadPid && downloadPort);
+    const hello = await firstFrame(manager, "o");
+    assert.deepEqual(hello.argv, ["--tcp-port", String(downloadPort), "--demo"]);
+    assert.equal(await portOpen(downloadPort), true); // The fake bridge closes on the first disconnect.
+    await waitFor(() => !pidAlive(downloadPid), 5000, "download bridge exit");
+    assert.equal(manager.status().state, "running");
+    assert.equal(manager.status().mode, "demo");
+    assert.equal((await manager.stop("o", true)).stopped, true);
   } finally {
     await manager.dispose();
   }

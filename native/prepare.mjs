@@ -57,12 +57,28 @@ const previewGateway = replacePinned(
   previewController, "if (!routeOk || !allowed || !boundedAppData)",
   "if (!routeOk || !previewAllowed || !boundedAppData)",
 );
+const readOnlyDownload = replacePinned(
+  previewGateway,
+  "        const bool allowed = command == COMM_FW_VERSION",
+  `        // Only identity and QML download can reach the device in Demo.
+        // The dashboard will be instantiated on a new loopback connection.
+        if (qEnvironmentVariableIsSet("VESC_PREVIEW_DEMO_DOWNLOAD") &&
+                (!routeOk || (command != COMM_FW_VERSION &&
+                command != COMM_GET_QML_UI_APP && command != COMM_GET_QML_UI_HW))) return;
+        const bool allowed = command == COMM_FW_VERSION`,
+);
+const demoController = replacePinned(
+  readOnlyDownload.replace('#include "settings-request.h"\n',
+    '#include "settings-request.h"\nbool previewHandleDownloadedQml(const QByteArray &source);\n'),
+  "if (current(epoch)) loadSource(source);",
+  "if (current(epoch) && !previewHandleDownloadedQml(source)) loadSource(source);",
+);
 // Landscape cockpit: both serve paths (simulator fixture and controller
 // download) converge on loadSource, so one hook applies the platform shim in
 // native/renderer.cpp to the in-memory copy. Sources stay untouched.
 const loadSourceDef = "void HostController::loadSource(const QByteArray &source) {";
 const withCockpitDecl = replacePinned(
-  previewGateway, loadSourceDef,
+  demoController, loadSourceDef,
   "QByteArray previewCockpitSource(const QByteArray &source);\n\n" + loadSourceDef,
 );
 writeFileSync(join(build, "hostcontroller.cpp"), replacePinned(

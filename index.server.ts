@@ -22,7 +22,7 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   server.handle(previewStart, (input) => manager.start(input));
-  server.handle(previewStop, (input) => manager.stop(input.owner));
+  server.handle(previewStop, (input) => manager.stop(input.owner, input.demo));
   server.handle(previewStatus, (input) => manager.status(input.owner));
   server.handle(previewFrame, (input) => manager.frame(input.owner, input.afterSeq));
   server.handle(previewPointer, (input) => manager.pointer(input));

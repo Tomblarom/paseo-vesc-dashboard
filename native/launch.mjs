@@ -53,9 +53,9 @@ function stop() {
 }
 
 async function run() {
-  // An optional trailing --cockpit selects the mobile cockpit variant; it is
-  // forwarded to the renderer untouched.
-  const base = transport[transport.length - 1] === "--cockpit" ? transport.slice(0, -1) : transport;
+  // The optional --demo and --cockpit flags are forwarded untouched.
+  const withoutCockpit = transport.at(-1) === "--cockpit" ? transport.slice(0, -1) : transport;
+  const base = withoutCockpit.at(-1) === "--demo" ? withoutCockpit.slice(0, -1) : withoutCockpit;
   const simulate = base.length === 1 && base[0] === "--simulate";
   const port = Number(base[1]);
   if (!simulate && (base.length !== 2 || base[0] !== "--tcp-port" ||

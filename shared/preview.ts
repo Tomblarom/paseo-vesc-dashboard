@@ -19,7 +19,7 @@ export const PREVIEW_MAX_PORT = 65535;
 export const PREVIEW_MAX_OWNER = 64;
 export const PREVIEW_MAX_MESSAGE = 500;
 
-export const previewModeSchema = z.enum(["simulate", "tcp", "vesc"]);
+export const previewModeSchema = z.enum(["simulate", "demo", "tcp", "vesc"]);
 export const previewStateSchema = z.enum(["idle", "starting", "running", "error"]);
 
 const portSchema = z.number().int().min(PREVIEW_MIN_PORT).max(PREVIEW_MAX_PORT);
@@ -38,16 +38,18 @@ export type PreviewMode = z.infer<typeof previewModeSchema>;
 export type PreviewState = z.infer<typeof previewStateSchema>;
 
 // Only one preview runs at a time. The starter passes a client-generated owner id;
-// stop/takeover requires a matching owner or an expired lease (see server/preview.ts).
+// VESC and Simulator use a lease. Demo runs without a lease and has an explicit
+// stop that remains available after the starting panel is closed.
 // VESC mode takes no port or device from the caller: the server uses the
 // host-configured character device and a supervised loopback bridge. The TCP
 // variant stays for backwards compatibility; the panel no longer offers it.
 // cockpit selects the mobile cockpit variant of platform-selecting QML;
-// flipping it restarts the run, like any other start-parameter change.
+// for Demo the variant is chosen when the run starts.
 export const previewStart = defineRpc({
   name: "vesc.preview.start",
   input: z.discriminatedUnion("mode", [
     z.object({ mode: z.literal("simulate"), owner: ownerSchema, cockpit: z.boolean().optional() }),
+    z.object({ mode: z.literal("demo"), owner: ownerSchema, cockpit: z.boolean().optional() }),
     z.object({ mode: z.literal("vesc"), owner: ownerSchema, cockpit: z.boolean().optional() }),
     z.object({
       mode: z.literal("tcp"),
@@ -64,7 +66,7 @@ export const previewStart = defineRpc({
       port: portSchema.optional(),
       owner: ownerSchema,
       startedAt: z.string(),
-      leaseUntil: z.string(),
+      leaseUntil: z.string().optional(),
     }),
     z.object({
       ok: z.literal(false),
@@ -77,7 +79,7 @@ export const previewStart = defineRpc({
 
 export const previewStop = defineRpc({
   name: "vesc.preview.stop",
-  input: z.object({ owner: ownerSchema }),
+  input: z.object({ owner: ownerSchema, demo: z.literal(true).optional() }),
   output: z.object({
     stopped: z.boolean(),
     reason: z.enum(["busy"]).optional(),

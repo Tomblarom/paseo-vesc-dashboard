@@ -70,6 +70,7 @@ function errorText(error: unknown): string {
 function modeLabel(mode: PreviewMode | undefined): string {
   if (mode === "vesc") return "VESC";
   if (mode === "simulate") return "simulator";
+  if (mode === "demo") return "demo";
   if (mode === "tcp") return "loopback TCP";
   return "preview";
 }
@@ -339,8 +340,12 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     mutationFn: (target?: boolean) => callStart({ mode: "simulate", owner, cockpit: target ?? cockpit }),
     ...startShared,
   });
+  const startDemo = useMutation({
+    mutationFn: (target?: boolean) => callStart({ mode: "demo", owner, cockpit: target ?? cockpit }),
+    ...startShared,
+  });
   const stopPreview = useMutation({
-    mutationFn: () => callStop({ owner }),
+    mutationFn: (demo?: true) => callStop({ owner, demo }),
     onMutate: () => setNotice(undefined),
     onSuccess: (data) => {
       if (!data.stopped) setNotice(data.message ?? "Stop refused.");
@@ -374,8 +379,9 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const active = remoteState === "starting" || remoteState === "running";
   const errored = remoteState === "error";
   const ownerOfRecord = statusQuery.data?.owner;
-  const ownedByOther = active && ownerOfRecord !== owner;
   const mode = statusQuery.data?.mode;
+  const ownedByOther = active && ownerOfRecord !== owner;
+  const stopDemo = active && mode === "demo";
   const remoteError =
     frame?.error ?? statusQuery.data?.error ?? (statusQuery.isError ? "Status request failed." : undefined);
   const runStartedAt = statusQuery.data?.startedAt;
@@ -476,15 +482,15 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     ? "Preview unavailable."
     : active
       ? "Waiting for the first frame…"
-      : "Connect a VESC or start the simulator.";
+        : "Connect a VESC, start the simulator, or play the demo.";
 
-  const busy = connectVesc.isPending || startSimulator.isPending || stopPreview.isPending;
+  const busy = connectVesc.isPending || startSimulator.isPending || startDemo.isPending || stopPreview.isPending;
 
   // Landscape cockpit toggle: only in landscape, only when the served QML
   // reports platform selection, and only for runs this panel owns. Toggling
   // restarts the run with the flipped cockpit flag.
   const showCockpitToggle =
-    interactive && frameDims.width > frameDims.height && statusQuery.data?.cockpitAvailable === true;
+    interactive && mode !== "demo" && frameDims.width > frameDims.height && statusQuery.data?.cockpitAvailable === true;
   const toggleCockpit = () => {
     if (!showCockpitToggle || busy) return;
     const target = !cockpit;
@@ -523,10 +529,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const showStatusText =
     !controlsMeasured || controlsWidth - actionsWidth - 8 >= STATUS_TEXT_MIN_WIDTH;
 
-  // No separate Stop button: while this panel owns the active run, the
-  // button it started with turns into Stop; the other start button stays
-  // disabled. Foreign runs stay locked; after an error both start buttons
-  // are available so a restart replaces the error state.
+  // The host-wide demo can be stopped from a new panel after an app reload.
   const ownActive = active && !ownedByOther;
   const stopMode = ownActive && (mode === "vesc" || mode === "simulate") ? mode : undefined;
   const stopVesc = stopMode === "vesc";
@@ -540,7 +543,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         disabled={busy || (!stopVesc && active)}
         primary
         colors={buttonColors}
-        onPress={() => (stopVesc ? stopPreview.mutate() : connectVesc.mutate(undefined))}
+        onPress={() => (stopVesc ? stopPreview.mutate(undefined) : connectVesc.mutate(undefined))}
         accessibilityLabel={stopVesc ? "Stop VESC preview" : "Connect VESC preview"}
       />
       <ActionButton
@@ -550,8 +553,18 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         disabled={busy || (!stopSimulator && active)}
         primary
         colors={buttonColors}
-        onPress={() => (stopSimulator ? stopPreview.mutate() : startSimulator.mutate(undefined))}
+        onPress={() => (stopSimulator ? stopPreview.mutate(undefined) : startSimulator.mutate(undefined))}
         accessibilityLabel={stopSimulator ? "Stop simulator preview" : "Start simulator preview"}
+      />
+      <ActionButton
+        title={stopDemo ? "Stop demo" : "Demo"}
+        pendingTitle={stopDemo ? "Stopping…" : "Starting…"}
+        pending={stopDemo ? stopPreview.isPending : startDemo.isPending}
+        disabled={busy || (active && !stopDemo && !stopVesc && !stopSimulator)}
+        primary
+        colors={buttonColors}
+        onPress={() => (stopDemo ? stopPreview.mutate(true) : startDemo.mutate(undefined))}
+        accessibilityLabel={stopDemo ? "Stop demo" : "Start demo"}
       />
     </>
   );
@@ -599,7 +612,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
           </View>
         )}
         {layout.compact ? <View style={styles.buttons}>{actionButtons}</View> : null}
-        {ownedByOther ? (
+        {ownedByOther && !stopDemo ? (
           <Text style={styles.muted}>
             Owned by another session. Stop is disabled until it releases the preview.
           </Text>

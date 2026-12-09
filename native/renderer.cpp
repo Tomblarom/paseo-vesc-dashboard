@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "hostcontroller.h"
+#include "demo-ride.h"
 #include "settings-request.h"
 #include "simulator.h"
 #include "uipreferences.h"
@@ -18,7 +19,9 @@
 #include <QQuickWindow>
 #include <QSocketNotifier>
 #include <QTimer>
+#include <sys/socket.h>
 #include <unistd.h>
+#include <functional>
 #include <utility>
 
 namespace {
@@ -28,6 +31,7 @@ constexpr int MaxControlLine = 4096;
 constexpr int MinViewport = 240;
 constexpr int MaxViewport = 1600;
 constexpr int MaxViewportPixels = 1440000;
+std::function<void(const QByteArray &)> receiveDemoSource;
 
 void sendEvent(QFile &output, const QJsonObject &event) {
     output.write(QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n');
@@ -165,7 +169,7 @@ void configureBikeFixture(SimNode &node) {
                     " l-in-current-max=25 l-current-max=40 l-watt-max=1200");
 }
 
-void configureSettingsFixture(SimulatedAdapter &simulator) {
+void configureSettingsFixture(SimulatedAdapter &simulator, bool demo) {
     // Sample values for settings also covered by the legacy read fixtures.
     QMap<QByteArray, QByteArray> values = {
         {"assist-w", "0.05"}, {"assist-type", "0"}, {"spd-lmt-pdl", "26"},
@@ -174,6 +178,14 @@ void configureSettingsFixture(SimulatedAdapter &simulator) {
     };
     for (int level = 1; level <= 10; ++level)
         values.insert("assist-" + QByteArray::number(level), QByteArray::number(level / 10.0, 'f', 1));
+    if (demo) {
+        const QMap<QByteArray, QByteArray> bikeValues = {
+            {"pdl-trq-offset", "0.8"}, {"pdl-trq-const", "40"}, {"brake-mode", "0"},
+            {"spd-snr-detect", "1"}, {"m-motor-temp-sens-type", "0"},
+            {"si-wheel-diameter", "0.72"}, {"si-battery-cells", "14"}, {"si-battery-ah", "20"},
+        };
+        for (auto it = bikeValues.cbegin(); it != bikeValues.cend(); ++it) values.insert(it.key(), it.value());
+    }
     QByteArray keys = "settings-keys 1";
     for (auto it = values.cbegin(); it != values.cend(); ++it) keys += ' ' + it.key();
     addBikeResponse(simulator.nodes[-1], "(settings-keys)", keys);
@@ -207,14 +219,14 @@ void configureSettingsFixture(SimulatedAdapter &simulator) {
         });
 }
 
-bool startFixture(SimulatedAdapter &simulator, const QByteArray &qml, bool bikeFixture) {
+bool startFixture(SimulatedAdapter &simulator, const QByteArray &qml, bool bikeFixture, bool demo) {
     SimNode node;
     node.name = "Dashboard simulator";
     node.appQml = qml;
     node.setupValues = syntheticSetupValues();
     if (bikeFixture) configureBikeFixture(node);
     simulator.nodes.insert(-1, node);
-    if (bikeFixture) configureSettingsFixture(simulator);
+    if (bikeFixture) configureSettingsFixture(simulator, demo);
 
     // The upstream test simulator keeps a request history. This continuous
     // preview has no consumers for it.
@@ -235,6 +247,55 @@ void varyTelemetry(QTimer &timer, SimulatedAdapter &simulator) {
     });
     timer.start(250);
 }
+
+void startDemoRide(QTimer &timer, SimulatedAdapter &simulator) {
+    QElapsedTimer clock;
+    clock.start();
+    auto update = [&simulator, clock] {
+        auto &node = simulator.nodes[-1];
+        auto &values = node.setupValues;
+        const auto elapsed = clock.elapsed();
+        const auto ride = DemoRide::sample(elapsed / 1000.0);
+        values.speed = ride.kmh / 3.6;
+        values.rpm = values.speed * 60 * 26 / 2.26; // Wheel circumference and effective electrical ratio.
+        values.current_in = ride.amps;
+        values.current_motor = ride.amps * 1.8;
+        values.duty_now = ride.kmh / 34.0;
+        values.battery_level = ride.charge;
+        values.v_in = ride.voltage;
+        values.temp_motor = 33.0 + 6.0 * (1.0 - std::exp(-elapsed / 90000.0));
+        values.temp_mos = values.temp_motor - 4.0;
+        values.amp_hours = (0.84 - ride.charge) * 20;
+        values.watt_hours = values.amp_hours * 55;
+        values.battery_wh = ride.charge * 20 * 52;
+        values.uptime_ms = static_cast<quint32>(elapsed);
+
+        const auto state = QByteArray("bike-state 1 assist=") + QByteArray::number(ride.assist)
+            + " walk=" + QByteArray::number(ride.walk) + " light=" + QByteArray::number(ride.light)
+            + " brake=" + QByteArray::number(ride.brake)
+            + " cadence-rpm=" + QByteArray::number(ride.cadence, 'f', 1)
+            + " torque-nm=" + QByteArray::number(ride.torque, 'f', 1)
+            + " wheel-kmh=" + QByteArray::number(ride.kmh, 'f', 2);
+        addBikeResponse(node, "(bike-state-send)", state);
+    };
+    // Reset the parser test fixture's deliberately artificial counters.
+    auto &values = simulator.nodes[-1].setupValues;
+    values = {};
+    values.vesc_id = 1;
+    values.num_vescs = 1;
+    update();
+    QObject::connect(&timer, &QTimer::timeout, &simulator, update);
+    timer.start(100);
+}
+}
+
+// The build hooks the bounded transfer here before HostController can load
+// device QML. The second transfer is entirely within the sandbox simulator.
+bool previewHandleDownloadedQml(const QByteArray &source) {
+    auto receive = std::exchange(receiveDemoSource, {});
+    if (!receive) return false;
+    receive(source);
+    return true;
 }
 
 // Landscape cockpit support, called from the patched HostController::loadSource
@@ -268,6 +329,7 @@ int main(int argc, char **argv) {
     QCommandLineParser parser;
     parser.addHelpOption();
     parser.addOption({"simulate", "Render QML through a synthetic VESC protocol fixture."});
+    parser.addOption({"demo", "Run the looping demo ride through the synthetic transport."});
     parser.addOption({"simulation-qml", "Read QML from a mounted file instead of the built-in dashboard.", "file"});
     parser.addOption({"tcp-port", "Render from the connected bridge socket passed as stdin.", "port"});
     parser.addOption({"serve-fixture", "Serve a synthetic VESC fixture on an ephemeral IPv4 loopback port for verification."});
@@ -277,6 +339,7 @@ int main(int argc, char **argv) {
     const bool simulate = parser.isSet("simulate");
     const bool serve = parser.isSet("serve-fixture");
     const bool external = parser.isSet("tcp-port");
+    const bool demo = parser.isSet("demo");
     bool validPort = false;
     int port = parser.value("tcp-port").toInt(&validPort);
     const bool bikeFixture = parser.isSet("simulation-qml");
@@ -297,11 +360,12 @@ int main(int argc, char **argv) {
             sendEvent(output, {{"type", "error"}, {"message", "Could not read the simulator dashboard QML."}});
             return 2;
         }
-        if (!startFixture(simulator, qml, bikeFixture)) {
+        if (!startFixture(simulator, qml, bikeFixture || demo, demo)) {
             sendEvent(output, {{"type", "error"}, {"message", "Could not start the loopback simulator."}});
             return 2;
         }
-        varyTelemetry(telemetry, simulator);
+        if (demo) startDemoRide(telemetry, simulator);
+        else varyTelemetry(telemetry, simulator);
         port = simulator.port();
     }
     if (serve) {
@@ -321,6 +385,25 @@ int main(int argc, char **argv) {
     host.setPreferences(&preferences);
     host.attachContainer(window.contentItem());
     PreviewControls controls(window, host);
+
+    if (demo && external) {
+        qputenv("VESC_PREVIEW_DEMO_DOWNLOAD", "1");
+        receiveDemoSource = [&](const QByteArray &source) {
+            // Bubblewrap can still hold a copy of the inherited fd. Shut down
+            // the socket itself so socat releases the serial device now.
+            ::shutdown(STDIN_FILENO, SHUT_RDWR);
+            host.disconnectForLifecycle();
+            qunsetenv("VESC_PREVIEW_CONNECTED_SOCKET");
+            qunsetenv("VESC_PREVIEW_DEMO_DOWNLOAD");
+            if (!startFixture(simulator, source, true, true)) {
+                sendEvent(output, {{"type", "error"}, {"message", "Could not start the loopback simulator."}});
+                app.exit(1);
+                return;
+            }
+            startDemoRide(telemetry, simulator);
+            host.connectManual("127.0.0.1", simulator.port());
+        };
+    }
 
     using Grab = QSharedPointer<QQuickItemGrabResult>;
     Grab pendingGrab;

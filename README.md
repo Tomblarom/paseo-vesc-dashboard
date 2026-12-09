@@ -2,8 +2,8 @@
 
 Open **Open VESC dashboard** in the workspace Command Center. Select **Connect
 VESC** for the controller attached to the Paseo host or **Simulator** for the QML
-from the configured `ebike_pkg` checkout with synthetic telemetry. The button
-used to start turns into **Stop** and ends the preview, releasing its connection.
+from the configured `ebike_pkg` checkout with synthetic telemetry. Select **Demo**
+to play a looping ride. Press the active button again to end its preview.
 
 ## Load a controller dashboard
 
@@ -28,7 +28,8 @@ Connect the controller via USB to the Paseo host. Each **Connect VESC** creates
 a temporary serial bridge on that host. The VESC must expose QML on the connected
 target.
 One preview runs per host. The panel that started it controls input, viewport
-size and stop. The host stops it after 30 seconds without polling from that panel.
+size and stop. The host stops a VESC or Simulator preview after 30 seconds
+without polling from that panel.
 
 ## Simulate the current branch
 
@@ -37,6 +38,27 @@ the configured checkout. Stop and start again after switching branches or editin
 QML. The simulator supplies sample settings for compatible dashboards. Settings
 edits only affect the current simulator session. Without a configured checkout,
 the simulator uses the built-in dashboard.
+
+## Play the demo ride
+
+Select **Demo** from an idle panel or from Simulator to use the configured
+simulation QML. With an empty Simulation checkout, Demo uses the built-in
+dashboard. To demonstrate the QML installed on a controller, open **Connect VESC**
+first, then select **Demo**. The plugin downloads the device QML over a read-only
+connection and releases USB before running that QML against the simulator. The
+demo uses the view variant selected at launch. Select **Cockpit** before starting
+Demo if you want to show the landscape cockpit.
+
+The ride loops through assist levels 0–5, turns the light on and off, brakes to a
+stop, and demonstrates walk assist. Speed, motor RPM, current, voltage, cadence
+and pedal torque change smoothly. The simulator supplies the telemetry, bike
+state and settings. Edits and **Store** affect only the temporary demo session.
+Physical controls and telemetry have no effect on the preview, and Demo sends no
+motor or settings commands to the controller.
+
+Select **Stop demo** to end the run. The demo keeps running when you close or
+reload the panel, and any panel on the same host can stop it. Stopping returns
+the panel to idle.
 
 ## Build and install
 
@@ -58,6 +80,8 @@ npm ci
 npm run build:native
 npm run typecheck
 npm test
+c++ -std=c++14 tests/demo-ride.cpp -o .local/build/demo-ride-test
+.local/build/demo-ride-test
 c++ -std=c++14 -fPIC tests/settings-request.cpp $(pkg-config --cflags --libs Qt5Core) -o .local/build/settings-request-test
 .local/build/settings-request-test
 paseo plugin install "$PWD"

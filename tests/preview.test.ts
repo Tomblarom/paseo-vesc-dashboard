@@ -320,6 +320,49 @@ test("unexpected renderer exit surfaces as disconnect", async () => {
   }
 });
 
+test("renderer output limits apply to individual lines and the trailing partial line", async (t) => {
+  const renderer = await installFixture("silent.mjs");
+  const manager = new PreviewManager({ rendererPath: renderer, ...FAST });
+  const owner = "o";
+  async function rendererOutput() {
+    assert.ok((await manager.start({ mode: "simulate", owner })).ok);
+    // Deliver an exact chunk through the stdout listener without relying on OS pipe coalescing.
+    const stdout = manager["session"]?.child.stdout;
+    assert.ok(stdout);
+    return stdout;
+  }
+  try {
+    await t.test("two valid frames in one chunk are both accepted", async () => {
+      const stdout = await rendererOutput();
+      const first = "A".repeat(500 * 1024);
+      const second = "B".repeat(500 * 1024);
+      const messages = [first, second].map((jpeg) => JSON.stringify({ type: "frame", jpeg }));
+      stdout.emit("data", Buffer.from(messages.join("\n") + "\n"));
+      const latest = manager.frame(owner);
+      assert.equal(latest.state, "running");
+      assert.equal(latest.seq, 2);
+      assert.ok(latest.jpeg === second, "Expected the second frame to be the latest");
+      await manager.stop(owner);
+    });
+
+    await t.test("a complete line over 640 KiB is rejected", async () => {
+      const stdout = await rendererOutput();
+      stdout.emit("data", Buffer.from(" ".repeat(640 * 1024 + 1) + "\n"));
+      assert.equal(manager.status().error, "Renderer sent an oversized message.");
+    });
+
+    await t.test("an unfinished line is rejected once it exceeds 704 KiB", async () => {
+      const stdout = await rendererOutput();
+      stdout.emit("data", Buffer.alloc(704 * 1024, " "));
+      assert.equal(manager.status().state, "starting");
+      stdout.emit("data", Buffer.from(" "));
+      assert.equal(manager.status().error, "Renderer sent an oversized message.");
+    });
+  } finally {
+    await manager.dispose();
+  }
+});
+
 test("oversize and invalid renderer output fail the session", async () => {
   for (const fixture of ["oversize.mjs", "invalid.mjs"]) {
     const renderer = await installFixture(fixture);

@@ -39,7 +39,7 @@ export const DEFAULT_KILL_MS = 2_000;
 
 // Largest single stdout line accepted: a max-size frame plus JSON framing.
 const MAX_LINE_BYTES = 640 * 1024;
-// Slack for a partial line still arriving in chunks before it counts as oversize.
+// Limit for the unfinished line carried over to the next read.
 const MAX_BUFFER_BYTES = MAX_LINE_BYTES + 64 * 1024;
 const MAX_CONTROL_BUFFER = 4096;
 const STDERR_TAIL_CHARS = 4096;
@@ -406,10 +406,6 @@ export class PreviewManager {
   private ingest(session: ActiveSession, chunk: Buffer): void {
     if (this.session !== session) return;
     session.buffer += chunk.toString("utf8");
-    if (session.buffer.length > MAX_BUFFER_BYTES) {
-      this.failSession(session, "Renderer sent an oversized message.");
-      return;
-    }
     let newline = session.buffer.indexOf("\n");
     while (newline >= 0) {
       const line = session.buffer.slice(0, newline);
@@ -421,6 +417,9 @@ export class PreviewManager {
       this.handleLine(session, line.trim());
       if (this.session !== session) return;
       newline = session.buffer.indexOf("\n");
+    }
+    if (session.buffer.length > MAX_BUFFER_BYTES) {
+      this.failSession(session, "Renderer sent an oversized message.");
     }
   }
 

@@ -21,6 +21,7 @@
 #include <QQuickWindow>
 #include <QSocketNotifier>
 #include <QTimer>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <functional>
@@ -360,8 +361,12 @@ int main(int argc, char **argv) {
     QApplication::setQuitOnLastWindowClosed(false);
     QQuickStyle::setStyle("Material");
 
+    // Node's inherited stdout can be nonblocking. Allow large JSON frames to
+    // wait for the reader so a partial write never drops their trailing bytes.
+    const int flags = ::fcntl(STDOUT_FILENO, F_GETFL);
     QFile output;
-    if (!output.open(STDOUT_FILENO, QIODevice::WriteOnly)) return 2;
+    if (flags < 0 || ::fcntl(STDOUT_FILENO, F_SETFL, flags & ~O_NONBLOCK) < 0 ||
+            !output.open(STDOUT_FILENO, QIODevice::WriteOnly)) return 2;
 
     QCommandLineParser parser;
     parser.addHelpOption();

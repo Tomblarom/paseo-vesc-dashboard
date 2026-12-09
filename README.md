@@ -11,7 +11,10 @@ The renderer downloads App QML, or Hardware QML when App QML is absent, from a
 direct VESC target and loads it into Qt on the Paseo host. Tap, click or drag
 inside the live image to operate the loaded QML. The floating **Full** button
 opens the same session full screen. Close it with **Close**, Android Back or Web
-Escape. The viewport fills the visible panel height when the preview starts and
+Escape. In Paseo desktop and web, click a numeric field in the preview and type
+with the keyboard. Ctrl+A or Command+A selects the field contents, and Enter
+lets the QML form finish editing. Keyboard shortcuts outside the preview stay
+with Paseo. The viewport fills the visible panel height when the preview starts and
 when the available height changes. Drag the grip on the lower edge to adjust
 the Qt viewport height in either view. Its width follows the space in Paseo.
 In landscape, a floating **Cockpit** button switches a platform-selecting

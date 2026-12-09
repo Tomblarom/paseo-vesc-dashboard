@@ -13,8 +13,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QQuickItemGrabResult>
+#include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSocketNotifier>
@@ -91,7 +93,42 @@ private:
         } else if (type == "pointer") {
             const auto events = message.value("events").toArray();
             if (events.size() > 12) return;
-            for (const auto &value : events) pointer(value.toObject());
+            for (const auto &value : events) {
+                const auto input = value.toObject();
+                if (input.value("phase") == "key") keyboard(input);
+                else pointer(input);
+            }
+        }
+    }
+
+    void keyboard(const QJsonObject &event) {
+        const auto *focus = window.activeFocusItem();
+        if (!focus || !focus->flags().testFlag(QQuickItem::ItemAcceptsInputMethod)) return;
+
+        static const QHash<QString, Qt::Key> editingKeys{
+            {"Backspace", Qt::Key_Backspace}, {"Delete", Qt::Key_Delete}, {"Enter", Qt::Key_Return},
+            {"ArrowLeft", Qt::Key_Left}, {"ArrowRight", Qt::Key_Right}, {"ArrowUp", Qt::Key_Up},
+            {"ArrowDown", Qt::Key_Down}, {"Home", Qt::Key_Home}, {"End", Qt::Key_End},
+        };
+        const auto input = event.value("key").toString();
+        auto modifiers = event.value("shift").toBool() ? Qt::ShiftModifier : Qt::NoModifier;
+        auto key = editingKeys.value(input, Qt::Key_unknown);
+        QString text;
+        if (input == "SelectAll") {
+            key = Qt::Key_A;
+            modifiers = Qt::ControlModifier;
+            text = "a";
+        } else if (input.size() == 1 && QStringLiteral("0123456789-.,").contains(input)) {
+            key = static_cast<Qt::Key>(input.at(0).unicode());
+            modifiers = Qt::NoModifier;
+            text = input;
+        } else if (key == Qt::Key_unknown) {
+            return;
+        }
+
+        for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+            QKeyEvent keyEvent(type, key, modifiers, text);
+            QCoreApplication::sendEvent(&window, &keyEvent);
         }
     }
 

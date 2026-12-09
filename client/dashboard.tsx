@@ -24,7 +24,7 @@ import {
 } from "../shared/preview";
 import { DashboardFullscreenModal } from "./fullscreen";
 import { PointerPreviewImage } from "./pointer-image";
-import { usePreviewPointerSender, type PointerEventInput } from "./pointer";
+import { usePreviewPointerSender, type PreviewInputEvent } from "./pointer";
 import { ViewportFrame } from "./viewport-frame";
 import { ViewportHandle } from "./viewport-handle";
 import {
@@ -498,7 +498,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     else if (mode === "vesc") connectVesc.mutate(target);
   };
 
-  const handlePointerEvent = (event: PointerEventInput) => {
+  const handleInputEvent = (event: PreviewInputEvent) => {
     if (!interactive) return;
     pointerSender.push(event);
   };
@@ -629,7 +629,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
                     style={imageStyle}
                     accessibilityLabel="Live dashboard frame"
                     interactive={interactive}
-                    onPointerEvent={handlePointerEvent}
+                    onInputEvent={handleInputEvent}
                     testID="preview-image"
                   />
                 </View>
@@ -681,7 +681,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         previewStyle={previewStyle}
         frameSize={frameDims}
         interactive={interactive}
-        onPointerEvent={handlePointerEvent}
+        onInputEvent={handleInputEvent}
         height={desired.height}
         minHeight={PREVIEW_MIN_VIEWPORT}
         maxHeight={Math.max(PREVIEW_MIN_VIEWPORT, modalMaxHeight)}

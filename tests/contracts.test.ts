@@ -3,11 +3,28 @@ import assert from "node:assert/strict";
 import {
   PREVIEW_MAX_FRAME_BASE64,
   previewFrame,
+  previewPointer,
   previewStart,
   previewStatus,
   previewStop,
 } from "../shared/preview";
 import { rendererSettings } from "../shared/settings";
+
+test("preview input accepts ordered pointer and editing keys and rejects arbitrary keys", () => {
+  const events = [
+    { phase: "press", x: 0.5, y: 0.4 },
+    { phase: "release", x: 0.5, y: 0.4 },
+    { phase: "key", key: "SelectAll" },
+    { phase: "key", key: "-" },
+    { phase: "key", key: "1" },
+    { phase: "key", key: "Enter" },
+  ];
+  const input = { owner: "panel-1", startedAt: "run", events };
+  assert.deepEqual(previewPointer.input.parse(input), input);
+  for (const key of ["a", "Escape", "Tab", "Control", "42", "SelectAll\n"]) {
+    assert.equal(previewPointer.input.safeParse({ ...input, events: [{ phase: "key", key }] }).success, false);
+  }
+});
 
 test("preview.start accepts simulator input", () => {
   assert.deepEqual(previewStart.input.parse({ mode: "simulate", owner: "panel-1" }), {

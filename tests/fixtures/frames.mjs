@@ -19,7 +19,12 @@ const controls = createInterface({ input: process.stdin });
 controls.on("line", (line) => {
   const event = JSON.parse(line);
   const jpeg = Buffer.from(JSON.stringify(event)).toString("base64");
-  const size = event.type === "resize" ? { width: event.width, height: event.height } : {};
+  const size = event.type === "resize" ? {
+    width: Math.floor(event.width * (event.pixelRatio ?? 1)),
+    height: Math.floor(event.height * (event.pixelRatio ?? 1)),
+    logicalWidth: event.width,
+    logicalHeight: event.height,
+  } : {};
   process.stdout.write(`${JSON.stringify({ type: "frame", jpeg, ...size })}\n`);
 });
 controls.on("close", () => process.exit(0));

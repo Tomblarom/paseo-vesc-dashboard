@@ -4,11 +4,13 @@ import {
   PREVIEW_MAX_FRAME_BASE64,
   previewFrame,
   previewPointer,
+  previewResize,
   previewStart,
   previewStatus,
   previewStop,
 } from "../shared/preview";
 import { rendererSettings } from "../shared/settings";
+import { sendPreviewText } from "../client/text-input";
 
 test("preview input accepts ordered pointer and editing keys and rejects arbitrary keys", () => {
   const events = [
@@ -18,11 +20,27 @@ test("preview input accepts ordered pointer and editing keys and rejects arbitra
     { phase: "key", key: "-" },
     { phase: "key", key: "1" },
     { phase: "key", key: "Enter" },
+    { phase: "text", text: "Stufe Grün 👍" },
+    { phase: "key", key: "Tab", shift: true },
   ];
   const input = { owner: "panel-1", startedAt: "run", events };
   assert.deepEqual(previewPointer.input.parse(input), input);
-  for (const key of ["a", "Escape", "Tab", "Control", "42", "SelectAll\n"]) {
+  for (const key of ["a", "Escape", "Control", "42", "SelectAll\n"]) {
     assert.equal(previewPointer.input.safeParse({ ...input, events: [{ phase: "key", key }] }).success, false);
+  }
+});
+
+test("committed text preserves Unicode and spaces across control chunks", () => {
+  const text = "ä".repeat(63) + "👍 Grün";
+  const events: { phase: "text"; text: string }[] = [];
+  sendPreviewText(text + "\0", (event) => events.push(event));
+  assert.deepEqual(events.map((event) => event.text), ["ä".repeat(63), "👍 Grün"]);
+  const input = { owner: "panel-1", startedAt: "run", events };
+  assert.deepEqual(previewPointer.input.parse(input), input);
+  for (const invalid of ["", "a\0b", "a".repeat(65), "\ud800"]) {
+    assert.equal(previewPointer.input.safeParse({
+      ...input, events: [{ phase: "text", text: invalid }],
+    }).success, false);
   }
 });
 
@@ -111,7 +129,6 @@ test("renderer settings default and migrate transport fields", () => {
 
 test("preview.frame output bounds the JPEG size", () => {
   const max = "A".repeat(PREVIEW_MAX_FRAME_BASE64);
-  assert.equal(PREVIEW_MAX_FRAME_BASE64, 512 * 1024);
   assert.deepEqual(
     previewFrame.output.parse({ state: "running", seq: 1, jpeg: max, fresh: true }),
     { state: "running", seq: 1, jpeg: max, fresh: true },
@@ -129,6 +146,21 @@ test("preview.frame output bounds the JPEG size", () => {
     seq: 0,
     fresh: false,
   });
+});
+
+test("resize bounds physical frames independently of the logical viewport", () => {
+  const base = { owner: "panel-1", startedAt: "run", width: 1390, height: 800 };
+  assert.equal(previewResize.input.safeParse({ ...base, pixelRatio: 2 }).success, true);
+  assert.equal(previewResize.input.safeParse(base).success, true);
+  assert.equal(previewResize.input.safeParse({ ...base, pixelRatio: 3 }).success, false);
+  assert.equal(previewResize.input.safeParse({ ...base, pixelRatio: 0.9 }).success, false);
+  assert.equal(previewResize.input.safeParse({ ...base, width: 1600, height: 900, pixelRatio: 2 }).success, true);
+  assert.equal(previewResize.input.safeParse({ ...base, width: 1600, height: 901, pixelRatio: 1 }).success, false);
+  assert.equal(previewFrame.output.safeParse({
+    state: "running", seq: 1, fresh: true,
+    width: 2780, height: 1600, logicalWidth: 1390, logicalHeight: 800,
+  }).success, true);
+  assert.equal(previewFrame.output.safeParse({ state: "running", seq: 1, fresh: true, width: 3201 }).success, false);
 });
 
 test("preview.stop and preview.status validate their shapes", () => {

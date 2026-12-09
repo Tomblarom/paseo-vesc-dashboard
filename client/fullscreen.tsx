@@ -11,7 +11,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import { PointerPreviewImage } from "./pointer-image";
-import type { PointerEventInput } from "./pointer";
+import type { PreviewInputEvent } from "./pointer";
 import { fitContain, frameInterior, type ViewportSize } from "./viewport";
 import { ViewportFrame } from "./viewport-frame";
 import { ViewportHandle } from "./viewport-handle";
@@ -59,7 +59,7 @@ export interface DashboardFullscreenModalProps {
   previewStyle: ViewStyle;
   frameSize: ViewportSize;
   interactive: boolean;
-  onPointerEvent: (event: PointerEventInput) => void;
+  onInputEvent: (event: PreviewInputEvent) => void;
   height: number;
   minHeight: number;
   maxHeight: number;
@@ -89,7 +89,7 @@ export function DashboardFullscreenModal({
   previewStyle,
   frameSize,
   interactive,
-  onPointerEvent,
+  onInputEvent,
   height,
   minHeight,
   maxHeight,
@@ -191,7 +191,7 @@ export function DashboardFullscreenModal({
                     style={imageStyle}
                     accessibilityLabel="Live dashboard frame"
                     interactive={interactive}
-                    onPointerEvent={onPointerEvent}
+                    onInputEvent={onInputEvent}
                     testID="preview-image-fullscreen"
                   />
                 </View>

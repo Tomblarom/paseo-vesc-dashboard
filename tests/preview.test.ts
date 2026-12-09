@@ -91,7 +91,11 @@ test("only the active preview owner can deliver input and resize the framebuffer
     await waitFor(() => manager.frame(owner).seq === 4, 5000, "initial frames");
 
     const { startedAt } = started;
-    const events = [{ phase: "press" as const, x: 0.5, y: 0.25 }];
+    const events = [
+      { phase: "press" as const, x: 0.5, y: 0.25 },
+      { phase: "release" as const, x: 0.5, y: 0.25 },
+      { phase: "key" as const, key: "1" as const },
+    ];
     assert.equal(manager.status("observer").owner, undefined);
     assert.equal(manager.pointer({ owner: "observer", startedAt, events }).accepted, false);
     assert.equal(manager.pointer({ owner, startedAt: "previous-run", events }).accepted, false);

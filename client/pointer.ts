@@ -4,7 +4,8 @@ import { previewPointer } from "../shared/preview";
 
 export type PreviewPointerInput = RpcInput<typeof previewPointer>;
 export type PreviewPointerOutput = RpcOutput<typeof previewPointer>;
-export type PointerEventInput = PreviewPointerInput["events"][number];
+export type PreviewInputEvent = PreviewPointerInput["events"][number];
+export type PointerEventInput = Exclude<PreviewInputEvent, { phase: "key" }>;
 export type PointerPhase = PointerEventInput["phase"];
 
 /** Mirrors the shared max(12) events per pointer RPC. */
@@ -44,27 +45,27 @@ export function normalizePointerPoint(
 }
 
 /**
- * Bound a pending queue while preserving tap/drag/release/cancel ordering.
- * The oldest intermediate moves are shed first and every terminal event is
- * kept. If terminals alone saturate the budget, only a prefix ending at a
- * release/cancel is kept; otherwise the kept prefix ends with a cancel at
- * the newest kept position, which is safer than discarding the terminal
- * event of an already-delivered press and stranding a touch on the device.
+ * Bound pending input while preserving tap/drag/release/cancel ordering.
+ * Shed the oldest intermediate moves first. If discrete input exceeds the
+ * budget, discard queued keys together so a partial edit is never submitted
+ * by a queued Enter. Then preserve the original pointer overflow behavior.
  */
 export function trimPendingPointerEvents(
-  events: PointerEventInput[],
+  events: PreviewInputEvent[],
   maxEvents: number = POINTER_MAX_PENDING_EVENTS,
-): PointerEventInput[] {
+): PreviewInputEvent[] {
   if (events.length <= maxEvents) return events;
   if (maxEvents <= 0) return [];
-  const terminals = events.filter((event) => event.phase !== "move");
-  if (terminals.length < maxEvents) {
+  const discreteCount = events.filter((event) => event.phase !== "move").length;
+  if (discreteCount <= maxEvents) {
     const moves = events.filter((event) => event.phase === "move");
-    const moveBudget = maxEvents - terminals.length;
-    const keptMoves = moveBudget > 0 ? new Set(moves.slice(-moveBudget)) : new Set<PointerEventInput>();
+    const moveBudget = maxEvents - discreteCount;
+    const keptMoves = new Set(moveBudget > 0 ? moves.slice(-moveBudget) : []);
     return events.filter((event) => event.phase !== "move" || keptMoves.has(event));
   }
-  const head = events.slice(0, maxEvents);
+  const pointers = events.filter((event) => event.phase !== "key");
+  if (pointers.length !== events.length) return trimPendingPointerEvents(pointers, maxEvents);
+  const head = pointers.slice(0, maxEvents);
   let lastIdle = -1;
   for (let i = 0; i < head.length; i += 1) {
     const phase = head[i]?.phase;
@@ -94,11 +95,11 @@ export interface PreviewPointerSenderOptions {
  * via status polling.
  */
 export function usePreviewPointerSender(options: PreviewPointerSenderOptions): {
-  push: (event: PointerEventInput) => void;
+  push: (event: PreviewInputEvent) => void;
 } {
   const liveRef = useRef(options);
   liveRef.current = options;
-  const queueRef = useRef<PointerEventInput[]>([]);
+  const queueRef = useRef<PreviewInputEvent[]>([]);
   const sendingRef = useRef(false);
   const lastSendAtRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -175,7 +176,7 @@ export function usePreviewPointerSender(options: PreviewPointerSenderOptions): {
   }, []);
 
   const push = useCallback(
-    (event: PointerEventInput) => {
+    (event: PreviewInputEvent) => {
       const live = liveRef.current;
       if (!live.enabled || live.startedAt === undefined) return;
       if (event.phase === "move") {

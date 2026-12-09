@@ -33,6 +33,17 @@ const pointerEvent = z.object({
   x: coordinate,
   y: coordinate,
 });
+export const previewKeyboardKeySchema = z.enum([
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-", ".", ",",
+  "Backspace", "Delete", "Enter", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
+  "Home", "End", "SelectAll",
+]);
+const keyboardEvent = z.object({
+  phase: z.literal("key"),
+  key: previewKeyboardKeySchema,
+  shift: z.boolean().optional(),
+});
+export type PreviewKeyboardEvent = z.infer<typeof keyboardEvent>;
 
 export type PreviewMode = z.infer<typeof previewModeSchema>;
 export type PreviewState = z.infer<typeof previewStateSchema>;
@@ -127,7 +138,7 @@ export const previewPointer = defineRpc({
   input: z.object({
     owner: ownerSchema,
     startedAt: z.string().min(1).max(40),
-    events: z.array(pointerEvent).min(1).max(12),
+    events: z.array(z.union([pointerEvent, keyboardEvent])).min(1).max(12),
   }),
   output: z.object({ accepted: z.boolean() }),
 });

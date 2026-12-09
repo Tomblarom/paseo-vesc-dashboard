@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Image,
+  Platform,
   View,
   type GestureResponderEvent,
   type ImageSourcePropType,
@@ -9,16 +10,17 @@ import {
 } from "react-native";
 import {
   normalizePointerPoint,
-  type PointerEventInput,
   type PointerPhase,
+  type PreviewInputEvent,
 } from "./pointer";
+import { focusWebPreview, onWebPreviewKey } from "./web";
 
 interface PointerPreviewImageProps {
   source: ImageSourcePropType;
   style?: ViewStyle;
   accessibilityLabel: string;
   interactive: boolean;
-  onPointerEvent: (event: PointerEventInput) => void;
+  onInputEvent: (event: PreviewInputEvent) => void;
   testID?: string;
 }
 
@@ -34,17 +36,19 @@ export function PointerPreviewImage({
   style,
   accessibilityLabel,
   interactive,
-  onPointerEvent,
+  onInputEvent,
   testID,
 }: PointerPreviewImageProps) {
   const [layout, setLayout] = useState({ width: 0, height: 0 });
   const trackingRef = useRef(false);
+  const viewRef = useRef<View>(null);
   const lastPointRef = useRef({ x: 0.5, y: 0.5 });
-  const liveRef = useRef({ interactive, onPointerEvent });
-  liveRef.current = { interactive, onPointerEvent };
+  const liveRef = useRef({ interactive, onInputEvent });
+  liveRef.current = { interactive, onInputEvent };
 
   useEffect(() => {
     if (!interactive) trackingRef.current = false;
+    if (interactive) return onWebPreviewKey(viewRef.current, (event) => liveRef.current.onInputEvent(event));
   }, [interactive]);
 
   const pointFor = (event: GestureResponderEvent) => {
@@ -60,11 +64,11 @@ export function PointerPreviewImage({
       // completes its press/release pair even if the release has no location.
       if (phase === "press" || phase === "move") return;
       const fallback = lastPointRef.current;
-      liveRef.current.onPointerEvent({ phase, x: fallback.x, y: fallback.y });
+      liveRef.current.onInputEvent({ phase, x: fallback.x, y: fallback.y });
       return;
     }
     lastPointRef.current = measured;
-    liveRef.current.onPointerEvent({ phase, x: measured.x, y: measured.y });
+    liveRef.current.onInputEvent({ phase, x: measured.x, y: measured.y });
   };
 
   const onLayout = (event: LayoutChangeEvent) => {
@@ -74,13 +78,16 @@ export function PointerPreviewImage({
 
   return (
     <View
+      ref={viewRef}
       accessible={false}
+      tabIndex={Platform.OS === "web" && interactive ? 0 : undefined}
       testID={testID}
       onLayout={onLayout}
       onStartShouldSetResponder={() => liveRef.current.interactive}
       onMoveShouldSetResponder={() => liveRef.current.interactive}
       onResponderGrant={(event) => {
         if (!liveRef.current.interactive) return;
+        focusWebPreview(viewRef.current);
         trackingRef.current = true;
         emit("press", event);
       }}

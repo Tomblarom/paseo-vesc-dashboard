@@ -3,5 +3,7 @@ isEmpty(HOST_SOURCE): error(Pass HOST_SOURCE pointing at the pinned VESC QML Hos
 include($$HOST_SOURCE/host.pro)
 
 TARGET = paseo-vesc-dashboard-qt
+INCLUDEPATH += $$PWD
+HEADERS += $$PWD/settings-request.h
 SOURCES -= $$HOST_SOURCE/src/main.cpp $$HOST_SOURCE/src/hostcontroller.cpp
 SOURCES += $$PWD/renderer.cpp $$GENERATED_CONTROLLER

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "hostcontroller.h"
+#include "settings-request.h"
 #include "simulator.h"
 #include "uipreferences.h"
 
@@ -164,6 +165,48 @@ void configureBikeFixture(SimNode &node) {
                     " l-in-current-max=25 l-current-max=40 l-watt-max=1200");
 }
 
+void configureSettingsFixture(SimulatedAdapter &simulator) {
+    // Sample values for settings also covered by the legacy read fixtures.
+    QMap<QByteArray, QByteArray> values = {
+        {"assist-w", "0.05"}, {"assist-type", "0"}, {"spd-lmt-pdl", "26"},
+        {"spd-lmt-thr", "6"}, {"time-pwr-off", "2"}, {"time-unlock", "10"},
+        {"unlock-mode", "1"}, {"l-in-current-max", "25"}, {"l-current-max", "40"},
+    };
+    for (int level = 1; level <= 10; ++level)
+        values.insert("assist-" + QByteArray::number(level), QByteArray::number(level / 10.0, 'f', 1));
+    QByteArray keys = "settings-keys 1";
+    for (auto it = values.cbegin(); it != values.cend(); ++it) keys += ' ' + it.key();
+    addBikeResponse(simulator.nodes[-1], "(settings-keys)", keys);
+    addBikeResponse(simulator.nodes[-1], "(settings-store)", "settings-result 1 store ok");
+
+    // The pinned simulator reads appResponses immediately after this signal.
+    // Keep only one dynamic reply so arbitrary accepted numbers do not grow the map.
+    QObject::connect(&simulator, &SimulatedAdapter::requestObserved, &simulator,
+        [&simulator, values = std::move(values), previous = QByteArray{}](const QVariantMap &event) mutable {
+            if (event.value("target").toInt() != -1 || event.value("command").toInt() != COMM_CUSTOM_APP_DATA)
+                return;
+            const auto payload = QByteArray::fromHex(event.value("payloadHex").toByteArray());
+            const auto request = PreviewSettings::parse(payload);
+            if (request.action != PreviewSettings::Action::Get && request.action != PreviewSettings::Action::Set)
+                return;
+
+            QByteArray reply;
+            auto value = values.find(request.key);
+            if (value == values.end()) {
+                reply = "settings-result 1 " + request.key + " unknown";
+            } else if (request.action == PreviewSettings::Action::Get) {
+                reply = "settings 1 " + request.key + '=' + value.value();
+            } else {
+                value.value() = request.value;
+                reply = "settings-result 1 " + request.key + " ok";
+            }
+            auto &responses = simulator.nodes[-1].appResponses;
+            responses.remove(previous);
+            responses.insert(payload, {reply + '\0'});
+            previous = payload;
+        });
+}
+
 bool startFixture(SimulatedAdapter &simulator, const QByteArray &qml, bool bikeFixture) {
     SimNode node;
     node.name = "Dashboard simulator";
@@ -171,6 +214,7 @@ bool startFixture(SimulatedAdapter &simulator, const QByteArray &qml, bool bikeF
     node.setupValues = syntheticSetupValues();
     if (bikeFixture) configureBikeFixture(node);
     simulator.nodes.insert(-1, node);
+    if (bikeFixture) configureSettingsFixture(simulator);
 
     // The upstream test simulator keeps a request history. This continuous
     // preview has no consumers for it.

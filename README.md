@@ -18,8 +18,11 @@ In landscape, a floating **Cockpit** button switches a platform-selecting
 dashboard to the mobile driving view; **Setup** switches back to the desktop
 configuration. Portrait views are unaffected.
 
-The native transport permits identity, discovery, QML and telemetry requests.
-It also permits the known read requests of the VESC E-Bike UI.
+The native transport permits identity, discovery, QML and telemetry requests,
+the known legacy E-Bike UI reads, and the E-Bike settings protocol. A dashboard
+can list and read settings, send edits, and request a controller configuration
+store. The preview checks the exact request format and the controller validates
+the keys and values. Use Connect VESC with dashboard QML you trust.
 
 Connect the controller via USB to the Paseo host. Each **Connect VESC** creates
 a temporary serial bridge on that host. The VESC must expose QML on the connected
@@ -31,7 +34,9 @@ size and stop. The host stops it after 30 seconds without polling from that pane
 
 The simulator looks for `ebike.qml` and then `ebike_dashboard.qml` at the root of
 the configured checkout. Stop and start again after switching branches or editing
-QML. Without a configured checkout, the simulator uses the built-in dashboard.
+QML. The simulator supplies sample settings for compatible dashboards. Settings
+edits only affect the current simulator session. Without a configured checkout,
+the simulator uses the built-in dashboard.
 
 ## Build and install
 
@@ -40,7 +45,7 @@ Bubblewrap and unprivileged user namespaces. The native build uses Qt 5.15, qmak
 the Qt GUI private headers, a C++ compiler, and zlib. For Debian 13 the packages are
 `build-essential`, `git`, `qtbase5-dev`, `qtbase5-private-dev`,
 `qtdeclarative5-dev`, `qtquickcontrols2-5-dev`, `qttools5-dev-tools`,
-`zlib1g-dev`, `bubblewrap`, `socat`, `qml-module-qtquick2`,
+`zlib1g-dev`, `pkg-config`, `bubblewrap`, `socat`, `qml-module-qtquick2`,
 `qml-module-qtquick-controls2`, `qml-module-qtquick-layouts`,
 `qml-module-qtquick-window2`, `qml-module-qt-labs-settings` and `libqt5svg5`.
 A device dashboard may require additional Qt QML modules.
@@ -53,6 +58,8 @@ npm ci
 npm run build:native
 npm run typecheck
 npm test
+c++ -std=c++14 -fPIC tests/settings-request.cpp $(pkg-config --cflags --libs Qt5Core) -o .local/build/settings-request-test
+.local/build/settings-request-test
 paseo plugin install "$PWD"
 ```
 

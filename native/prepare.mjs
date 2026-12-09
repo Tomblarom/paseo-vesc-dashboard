@@ -34,7 +34,7 @@ const socketAdoption = `
 `;
 writeFileSync(join(build, "vescinterface.cpp"), replacePinned(patched, connect, connect + socketAdoption));
 
-const controller = read(join(host, "src", "hostcontroller.cpp"));
+const controller = '#include "settings-request.h"\n' + read(join(host, "src", "hostcontroller.cpp"));
 const allowlist = "command == COMM_CUSTOM_APP_DATA || command == COMM_GET_VALUES_SETUP || command == COMM_GET_VALUES_SETUP_SELECTIVE;";
 const narrowerAllowlist = `command == COMM_GET_VALUES || command == COMM_GET_VALUES_SELECTIVE ||
                 command == COMM_GET_VALUES_SETUP || command == COMM_GET_VALUES_SETUP_SELECTIVE;
@@ -50,11 +50,12 @@ const narrowerAllowlist = `command == COMM_GET_VALUES || command == COMM_GET_VAL
             QByteArray("(bike-settings-send 'controller)") + '\\0',
             QByteArray("(bike-settings-send 'bike)") + '\\0',
         };
-        const bool previewRead = allowed || (command == COMM_CUSTOM_APP_DATA && appReads.contains(appRead));`;
+        const bool previewAllowed = allowed || (command == COMM_CUSTOM_APP_DATA &&
+            (appReads.contains(appRead) || PreviewSettings::parse(appRead).action != PreviewSettings::Action::Invalid));`;
 const previewController = replacePinned(controller, allowlist, narrowerAllowlist);
 const previewGateway = replacePinned(
   previewController, "if (!routeOk || !allowed || !boundedAppData)",
-  "if (!routeOk || !previewRead || !boundedAppData)",
+  "if (!routeOk || !previewAllowed || !boundedAppData)",
 );
 // Landscape cockpit: both serve paths (simulator fixture and controller
 // download) converge on loadSource, so one hook applies the platform shim in

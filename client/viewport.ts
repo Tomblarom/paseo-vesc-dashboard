@@ -1,6 +1,9 @@
 import {
   PREVIEW_FRAME_HEIGHT,
   PREVIEW_FRAME_WIDTH,
+  PREVIEW_MAX_FRAME_PIXELS,
+  PREVIEW_MAX_FRAME_SIDE,
+  PREVIEW_MAX_PIXEL_RATIO,
   PREVIEW_MAX_VIEWPORT,
   PREVIEW_MAX_VIEWPORT_PIXELS,
   PREVIEW_MIN_VIEWPORT,
@@ -44,16 +47,28 @@ export function clampViewportHeight(height: number, width: number): number {
   return Math.min(max, Math.max(PREVIEW_MIN_VIEWPORT, Math.round(height)));
 }
 
+/** Largest device scale that fits the renderer's physical-pixel budget. */
+export function viewportPixelRatio(size: ViewportSize, deviceScale: number): number {
+  const scale = Number.isFinite(deviceScale) ? Math.max(1, deviceScale) : 1;
+  return Math.min(
+    scale,
+    PREVIEW_MAX_PIXEL_RATIO,
+    PREVIEW_MAX_FRAME_SIDE / size.width,
+    PREVIEW_MAX_FRAME_SIDE / size.height,
+    Math.sqrt(PREVIEW_MAX_FRAME_PIXELS / (size.width * size.height)),
+  );
+}
+
 /**
  * Fit a frame into an available area, preserving aspect. Whole pixels, at
  * least 1×1; total function so layout measurement can call it directly.
  */
-export function fitContain(frame: ViewportSize, availWidth: number, availHeight: number): ViewportSize {
+export function fitContain(frame: ViewportSize, availWidth: number, availHeight: number, deviceScale = 1): ViewportSize {
   const fw = frame.width > 0 ? frame.width : PREVIEW_FRAME_WIDTH;
   const fh = frame.height > 0 ? frame.height : PREVIEW_FRAME_HEIGHT;
   const aw = Math.max(1, Math.floor(availWidth));
   const ah = Math.max(1, Math.floor(availHeight));
-  const scale = Math.min(aw / fw, ah / fh);
+  const scale = Math.min(aw / fw, ah / fh, 1 / Math.max(1, deviceScale));
   return {
     width: Math.max(1, Math.floor(fw * scale)),
     height: Math.max(1, Math.floor(fh * scale)),
@@ -84,14 +99,12 @@ export function frameDimensions(
 
 /** Carry prior dimensions across an unchanged (stale-seq) frame response. */
 export function retainedFrameDimensions(
-  previous: { width?: unknown; height?: unknown } | null | undefined,
-): { width?: number; height?: number } {
-  const out: { width?: number; height?: number } = {};
-  if (typeof previous?.width === "number" && Number.isFinite(previous.width)) {
-    out.width = previous.width;
-  }
-  if (typeof previous?.height === "number" && Number.isFinite(previous.height)) {
-    out.height = previous.height;
+  previous: { width?: unknown; height?: unknown; logicalWidth?: unknown; logicalHeight?: unknown } | null | undefined,
+): { width?: number; height?: number; logicalWidth?: number; logicalHeight?: number } {
+  const out: { width?: number; height?: number; logicalWidth?: number; logicalHeight?: number } = {};
+  for (const key of ["width", "height", "logicalWidth", "logicalHeight"] as const) {
+    const value = previous?.[key];
+    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
   }
   return out;
 }

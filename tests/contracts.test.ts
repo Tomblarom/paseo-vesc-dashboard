@@ -4,6 +4,7 @@ import {
   PREVIEW_MAX_FRAME_BASE64,
   previewFrame,
   previewPointer,
+  previewResize,
   previewStart,
   previewStatus,
   previewStop,
@@ -128,7 +129,6 @@ test("renderer settings default and migrate transport fields", () => {
 
 test("preview.frame output bounds the JPEG size", () => {
   const max = "A".repeat(PREVIEW_MAX_FRAME_BASE64);
-  assert.equal(PREVIEW_MAX_FRAME_BASE64, 512 * 1024);
   assert.deepEqual(
     previewFrame.output.parse({ state: "running", seq: 1, jpeg: max, fresh: true }),
     { state: "running", seq: 1, jpeg: max, fresh: true },
@@ -146,6 +146,21 @@ test("preview.frame output bounds the JPEG size", () => {
     seq: 0,
     fresh: false,
   });
+});
+
+test("resize bounds physical frames independently of the logical viewport", () => {
+  const base = { owner: "panel-1", startedAt: "run", width: 1390, height: 800 };
+  assert.equal(previewResize.input.safeParse({ ...base, pixelRatio: 2 }).success, true);
+  assert.equal(previewResize.input.safeParse(base).success, true);
+  assert.equal(previewResize.input.safeParse({ ...base, pixelRatio: 3 }).success, false);
+  assert.equal(previewResize.input.safeParse({ ...base, pixelRatio: 0.9 }).success, false);
+  assert.equal(previewResize.input.safeParse({ ...base, width: 1600, height: 900, pixelRatio: 2 }).success, true);
+  assert.equal(previewResize.input.safeParse({ ...base, width: 1600, height: 901, pixelRatio: 1 }).success, false);
+  assert.equal(previewFrame.output.safeParse({
+    state: "running", seq: 1, fresh: true,
+    width: 2780, height: 1600, logicalWidth: 1390, logicalHeight: 800,
+  }).success, true);
+  assert.equal(previewFrame.output.safeParse({ state: "running", seq: 1, fresh: true, width: 3201 }).success, false);
 });
 
 test("preview.stop and preview.status validate their shapes", () => {

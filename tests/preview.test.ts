@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { minimalChildEnv } from "../server/child-env";
 import { PreviewManager } from "../server/preview";
+import { PREVIEW_MAX_FRAME_BASE64 } from "../shared/preview";
 import {
   decodeJpeg,
   installFixture,
@@ -137,10 +138,11 @@ test("only the active preview owner can deliver input and resize the framebuffer
     await waitFor(() => manager.frame(owner).seq === 5, 5000, "relayed pointer");
     assert.deepEqual(decodeJpeg(manager.frame(owner).jpeg!), { type: "pointer", events });
 
-    assert.equal(manager.resize({ owner, startedAt, width: 600, height: 900 }).accepted, true);
+    assert.equal(manager.resize({ owner, startedAt, width: 600, height: 900, pixelRatio: 2 }).accepted, true);
     await waitFor(() => manager.frame(owner).seq === 6, 5000, "resized frame");
     const frame = manager.frame(owner, 6);
-    assert.deepEqual([frame.width, frame.height, frame.fresh], [600, 900, false]);
+    assert.deepEqual([frame.width, frame.height, frame.logicalWidth, frame.logicalHeight, frame.fresh],
+      [1200, 1800, 600, 900, false]);
   } finally {
     await manager.dispose();
   }
@@ -345,15 +347,15 @@ test("renderer output limits apply to individual lines and the trailing partial 
       await manager.stop(owner);
     });
 
-    await t.test("a complete line over 640 KiB is rejected", async () => {
+    await t.test("a complete line over the frame limit plus framing is rejected", async () => {
       const stdout = await rendererOutput();
-      stdout.emit("data", Buffer.from(" ".repeat(640 * 1024 + 1) + "\n"));
+      stdout.emit("data", Buffer.from(" ".repeat(PREVIEW_MAX_FRAME_BASE64 + 4097) + "\n"));
       assert.equal(manager.status().error, "Renderer sent an oversized message.");
     });
 
-    await t.test("an unfinished line is rejected once it exceeds 704 KiB", async () => {
+    await t.test("an unfinished line is rejected once it exceeds its buffer limit", async () => {
       const stdout = await rendererOutput();
-      stdout.emit("data", Buffer.alloc(704 * 1024, " "));
+      stdout.emit("data", Buffer.alloc(PREVIEW_MAX_FRAME_BASE64 + 4096 + 64 * 1024, " "));
       assert.equal(manager.status().state, "starting");
       stdout.emit("data", Buffer.from(" "));
       assert.equal(manager.status().error, "Renderer sent an oversized message.");

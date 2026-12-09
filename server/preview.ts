@@ -9,6 +9,8 @@ import { QML_FILE_ENV, resolveSimulationQml } from "./qml-source";
 import { startVescBridge, type VescBridge } from "./vesc-bridge";
 import {
   PREVIEW_MAX_FRAME_BASE64,
+  PREVIEW_MAX_FRAME_PIXELS,
+  PREVIEW_MAX_FRAME_SIDE,
   PREVIEW_MAX_MESSAGE,
   PREVIEW_MAX_PORT,
   PREVIEW_MAX_VIEWPORT,
@@ -38,7 +40,7 @@ export const DEFAULT_TERM_MS = 2_000;
 export const DEFAULT_KILL_MS = 2_000;
 
 // Largest single stdout line accepted: a max-size frame plus JSON framing.
-const MAX_LINE_BYTES = 640 * 1024;
+const MAX_LINE_BYTES = PREVIEW_MAX_FRAME_BASE64 + 4096;
 // Limit for the unfinished line carried over to the next read.
 const MAX_BUFFER_BYTES = MAX_LINE_BYTES + 64 * 1024;
 const MAX_CONTROL_BUFFER = 4096;
@@ -77,7 +79,7 @@ interface ActiveSession {
   state: Exclude<PreviewState, "idle" | "error">;
   lastJpeg?: string;
   textInputFocused?: boolean;
-  viewport?: { width: number; height: number };
+  viewport?: { width: number; height: number; logicalWidth?: number; logicalHeight?: number };
   lastFrameAt?: string;
   tmpHome: string;
   buffer: string;
@@ -332,8 +334,8 @@ export class PreviewManager {
     return this.control(owner, startedAt, { type: "pointer", events });
   }
 
-  resize({ owner, startedAt, width, height }: RpcInput<typeof previewResize>) {
-    return this.control(owner, startedAt, { type: "resize", width, height });
+  resize({ owner, startedAt, width, height, pixelRatio }: RpcInput<typeof previewResize>) {
+    return this.control(owner, startedAt, { type: "resize", width, height, pixelRatio });
   }
 
   private control(owner: string, startedAt: string, event: object): { accepted: boolean } {
@@ -462,9 +464,18 @@ export class PreviewManager {
       }
       this.seq += 1;
       session.lastJpeg = jpeg;
-      const { width, height } = event as { width?: unknown; height?: unknown };
-      session.viewport = isViewportSide(width) && isViewportSide(height) &&
-        width * height <= PREVIEW_MAX_VIEWPORT_PIXELS ? { width, height } : undefined;
+      const { width, height, logicalWidth, logicalHeight } = event as {
+        width?: unknown; height?: unknown; logicalWidth?: unknown; logicalHeight?: unknown;
+      };
+      session.viewport = typeof width === "number" && Number.isInteger(width) &&
+        width >= PREVIEW_MIN_VIEWPORT && width <= PREVIEW_MAX_FRAME_SIDE &&
+        typeof height === "number" && Number.isInteger(height) &&
+        height >= PREVIEW_MIN_VIEWPORT && height <= PREVIEW_MAX_FRAME_SIDE &&
+        width * height <= PREVIEW_MAX_FRAME_PIXELS ? {
+          width, height,
+          ...(isViewportSide(logicalWidth) && isViewportSide(logicalHeight) &&
+            logicalWidth * logicalHeight <= PREVIEW_MAX_VIEWPORT_PIXELS ? { logicalWidth, logicalHeight } : {}),
+        } : undefined;
       const { cockpit } = event as { cockpit?: unknown };
       if (typeof cockpit === "boolean") session.cockpitAvailable = cockpit;
       const { textInputFocused } = event as { textInputFocused?: unknown };

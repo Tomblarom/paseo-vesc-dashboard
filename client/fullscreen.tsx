@@ -60,6 +60,8 @@ export interface DashboardFullscreenModalProps {
   placeholderError: boolean;
   previewStyle: ViewStyle;
   frameSize: ViewportSize;
+  logicalHeight: number;
+  deviceScale: number;
   interactive: boolean;
   textInputFocused: boolean;
   onInputEvent: (event: PreviewInputEvent) => void;
@@ -93,6 +95,8 @@ export function DashboardFullscreenModal({
   placeholderError,
   previewStyle,
   frameSize,
+  logicalHeight,
+  deviceScale,
   interactive,
   textInputFocused,
   onInputEvent,
@@ -120,11 +124,11 @@ export function DashboardFullscreenModal({
   const availW = frameInterior(body.width);
   const availH = frameInterior(body.height);
   const measured = availW > 0 && availH > 0;
-  const fitted = measured ? fitContain(frameSize, availW, availH) : undefined;
+  const fitted = measured ? fitContain(frameSize, availW, availH, deviceScale) : undefined;
   const imageStyle: ViewStyle = fitted
     ? { width: fitted.width, height: fitted.height, backgroundColor: theme.colors.surface1 }
     : previewStyle;
-  const pointsPerPixel = fitted && fitted.height > 0 ? frameSize.height / fitted.height : 1;
+  const pointsPerPixel = fitted && fitted.height > 0 ? logicalHeight / fitted.height : 1;
 
   const pad = compact ? 16 : 24;
   const styles = useMemo(

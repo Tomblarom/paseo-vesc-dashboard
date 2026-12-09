@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   Text,
+  useWindowDimensions,
   View,
   type LayoutChangeEvent,
 } from "react-native";
@@ -36,6 +37,7 @@ import {
   frameDimensions,
   frameInterior,
   retainedFrameDimensions,
+  viewportPixelRatio,
   type ViewportSize,
 } from "./viewport";
 
@@ -138,6 +140,7 @@ function ActionButton({
 }
 
 export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorkspacePanelProps) {
+  const { scale: deviceScale } = useWindowDimensions();
   const key = `${host.id}:${workspaceId}`;
   const panel = useMemo(() => {
     const existing = panelSessions.get(key);
@@ -182,6 +185,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   const width = measured ? clampViewportWidth(effW) : 0;
   const height = measured ? clampViewportHeight(Math.min(manualHeight ?? effH, effH), width) : 0;
   const desired: ViewportSize = useMemo(() => ({ width, height }), [width, height]);
+  const pixelRatio = measured ? viewportPixelRatio(desired, deviceScale) : 1;
   const maxHeight = measured ? clampViewportHeight(availH, width) : 0;
   const modalMaxHeight = measured
     ? clampViewportHeight(modalAvailH, clampViewportWidth(modalAvailW))
@@ -299,7 +303,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     [jpeg],
   );
   const frameDims = frameDimensions(frame);
-  const fitted = fitContain(frameDims, availW, availH);
+  const fitted = fitContain(frameDims, availW, availH, deviceScale);
   const previewStyle = useMemo(
     () => ({ ...styles.preview, aspectRatio: frameDims.width / frameDims.height }),
     [styles.preview, frameDims.width, frameDims.height],
@@ -311,7 +315,8 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         : previewStyle,
     [measured, fitted.width, fitted.height, theme.colors.surface1, previewStyle],
   );
-  const pointsPerPixel = measured && fitted.height > 0 ? frameDims.height / fitted.height : 1;
+  const logicalHeight = frame?.logicalHeight ?? frameDims.height;
+  const pointsPerPixel = measured && fitted.height > 0 ? logicalHeight / fitted.height : 1;
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["paseo-vesc-dashboard"] });
@@ -359,12 +364,13 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     onSettled: refresh,
   });
   const resizeViewport = useMutation({
-    mutationFn: (input: { size: ViewportSize; startedAt: string }) =>
+    mutationFn: (input: { size: ViewportSize; pixelRatio: number; startedAt: string }) =>
       callResize({
         owner,
         startedAt: input.startedAt,
         width: input.size.width,
         height: input.size.height,
+        pixelRatio: input.pixelRatio,
       }),
     onMutate: () => setNotice(undefined),
     onSuccess: (data) => {
@@ -437,7 +443,7 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
   // Coalesce changes between frames while keeping the image moving during a drag.
   const resizeRef = useRef(resizeViewport.mutate);
   resizeRef.current = resizeViewport.mutate;
-  const lastResizeRef = useRef<{ run: string; width: number; height: number; sentAt: number } | undefined>(
+  const lastResizeRef = useRef<{ run: string; width: number; height: number; pixelRatio: number; sentAt: number } | undefined>(
     undefined,
   );
   useEffect(() => {
@@ -446,7 +452,8 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
     if (
       last?.run === runStartedAt &&
       last.width === desired.width &&
-      last.height === desired.height
+      last.height === desired.height &&
+      last.pixelRatio === pixelRatio
     ) {
       return;
     }
@@ -456,11 +463,11 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
       ? Math.max(0, VIEWPORT_RESIZE_INTERVAL_MS - (Date.now() - last.sentAt))
       : 0;
     const timer = setTimeout(() => {
-      lastResizeRef.current = { run, ...size, sentAt: Date.now() };
-      resizeRef.current({ size, startedAt: run });
+      lastResizeRef.current = { run, ...size, pixelRatio, sentAt: Date.now() };
+      resizeRef.current({ size, pixelRatio, startedAt: run });
     }, delay);
     return () => clearTimeout(timer);
-  }, [interactive, runStartedAt, measured, desired.width, desired.height]);
+  }, [interactive, runStartedAt, measured, desired.width, desired.height, pixelRatio]);
 
   const dotColor =
     remoteState === "running"
@@ -685,6 +692,8 @@ export function DashboardPanel({ theme, layout, host, workspaceId }: PluginWorks
         placeholderError={errored}
         previewStyle={previewStyle}
         frameSize={frameDims}
+        logicalHeight={logicalHeight}
+        deviceScale={deviceScale}
         interactive={interactive}
         textInputFocused={textInputFocused}
         onInputEvent={handleInputEvent}

@@ -18,6 +18,9 @@ lets the QML form finish editing. The demo accepts clicks only. Keyboard shortcu
 with Paseo. The viewport fills the visible panel height when the preview starts and
 when the available height changes. Drag the grip on the lower edge to adjust
 the Qt viewport height in either view. Its width follows the space in Paseo.
+The preview renders at the display's pixel density where the renderer's bounded
+frame size permits it; larger viewports may be displayed smaller to avoid
+upscaling.
 In landscape, a floating **Cockpit** button switches a platform-selecting
 dashboard to the mobile driving view; **Setup** switches back to the desktop
 configuration. Portrait views are unaffected. Switching restarts the renderer;

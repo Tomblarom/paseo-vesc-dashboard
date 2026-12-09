@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <functional>
 #include <utility>
+#include <cmath>
 
 namespace {
 const QSize FrameSize(480, 800);
@@ -35,6 +36,9 @@ constexpr int MaxControlLine = 4096;
 constexpr int MinViewport = 240;
 constexpr int MaxViewport = 1600;
 constexpr int MaxViewportPixels = 1440000;
+constexpr int MaxFrameSide = 3200;
+constexpr int MaxFramePixels = 5760000;
+constexpr qreal MaxPixelRatio = 3;
 std::function<void(const QByteArray &)> receiveDemoSource;
 
 void sendEvent(QFile &output, const QJsonObject &event) {
@@ -47,7 +51,7 @@ QByteArray encodeFrame(const QImage &image) {
         QByteArray jpeg;
         QBuffer bytes(&jpeg);
         if (bytes.open(QIODevice::WriteOnly) && image.save(&bytes, "JPEG", quality)
-                && jpeg.size() <= 384 * 1024) return jpeg;
+                && jpeg.size() <= 3 * 1024 * 1024) return jpeg;
     }
     return {};
 }
@@ -65,6 +69,11 @@ public:
         const auto *focus = window.activeFocusItem();
         return keyboardEnabled && !host.inputLocked() && focus &&
                focus->flags().testFlag(QQuickItem::ItemAcceptsInputMethod);
+    }
+
+    QSize frameSize() const {
+        return QSize(int(std::floor(window.width() * pixelRatio)),
+                     int(std::floor(window.height() * pixelRatio)));
     }
 
 private:
@@ -95,9 +104,16 @@ private:
         if (type == "resize") {
             const auto width = message.value("width").toInt();
             const auto height = message.value("height").toInt();
+            const auto ratio = message.value("pixelRatio").toDouble(1);
             if (width < MinViewport || width > MaxViewport || height < MinViewport || height > MaxViewport ||
-                width * height > MaxViewportPixels || window.size() == QSize(width, height)) return;
+                width * height > MaxViewportPixels || !std::isfinite(ratio) || ratio < 1 || ratio > MaxPixelRatio) return;
+            const auto frameWidth = int(std::floor(width * ratio));
+            const auto frameHeight = int(std::floor(height * ratio));
+            if (frameWidth > MaxFrameSide || frameHeight > MaxFrameSide ||
+                frameWidth * frameHeight > MaxFramePixels) return;
+            if (window.size() == QSize(width, height) && pixelRatio == ratio) return;
             cancelPointer();
+            pixelRatio = ratio;
             window.resize(width, height);
         } else if (type == "pointer") {
             const auto events = message.value("events").toArray();
@@ -192,6 +208,7 @@ private:
     QElapsedTimer clock;
     QByteArray pending;
     bool pressed = false;
+    qreal pixelRatio = 1;
 };
 
 void addBikeResponse(SimNode &node, const QByteArray &request, const QByteArray &reply) {
@@ -475,18 +492,26 @@ int main(int argc, char **argv) {
     QObject::connect(&capture, &QTimer::timeout, &app, [&] {
         if (pendingGrab || host.stage() != "ready") return;
         auto item = window.contentItem();
-        pendingGrab = item->grabToImage(window.size());
+        const auto logicalSize = window.size();
+        pendingGrab = item->grabToImage(controls.frameSize());
         if (!pendingGrab) return;
-        QObject::connect(pendingGrab.data(), &QQuickItemGrabResult::ready, &app, [&] {
+        QObject::connect(pendingGrab.data(), &QQuickItemGrabResult::ready, &app, [&, logicalSize] {
             const auto grab = std::exchange(pendingGrab, Grab{});
             if (host.stage() != "ready" || grab->image().isNull()) return;
             const auto jpeg = encodeFrame(grab->image());
+            if (jpeg.isEmpty()) {
+                capture.stop();
+                sendEvent(output, {{"type", "error"}, {"message", "Could not encode the preview frame within the size limit."}});
+                app.exit(1);
+                return;
+            }
             const auto textInputFocused = controls.textInputFocused();
-            if (jpeg.isEmpty() || (previousFrame == jpeg && previousTextInputFocused == textInputFocused)) return;
+            if (previousFrame == jpeg && previousTextInputFocused == textInputFocused) return;
             previousFrame = jpeg;
             previousTextInputFocused = textInputFocused;
             sendEvent(output, {{"type", "frame"}, {"jpeg", QString::fromLatin1(jpeg.toBase64())},
                                {"width", grab->image().width()}, {"height", grab->image().height()},
+                               {"logicalWidth", logicalSize.width()}, {"logicalHeight", logicalSize.height()},
                                {"cockpit", g_previewCockpitAvailable}, {"textInputFocused", textInputFocused}});
         });
     });
